@@ -44,7 +44,14 @@ _raw_hosts = env.list('HOSTS', default=[])
 _raw_hosts = list(dict.fromkeys(['localhost', '127.0.0.1', *_raw_hosts]))
 # ALLOWED_HOSTS 不带端口；CSRF_TRUSTED_ORIGINS 保留端口
 ALLOWED_HOSTS = sorted({h.split(':', 1)[0] if ':' in h else h for h in _raw_hosts})
-schemes = ['https', 'http'] if USE_HTTPS else ['http']
+# DEBUG 同时放开 http/https 便于本地开发；非 DEBUG 时按 USE_HTTPS 收紧，
+# 避免生产 HTTPS 还额外信任明文 http:// 来源。
+if DEBUG:
+    schemes = ['https', 'http']
+elif USE_HTTPS:
+    schemes = ['https']
+else:
+    schemes = ['http']
 CSRF_TRUSTED_ORIGINS = [
     f'{scheme}://{host}'
     for host in _raw_hosts
@@ -96,10 +103,11 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'axes.middleware.AxesMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'auditlog.middleware.AuditlogMiddleware',
+    # Axes 官方文档要求放最后：它只在响应阶段改写锁定响应
+    'axes.middleware.AxesMiddleware',
 ]
 
 ROOT_URLCONF = 'config.urls'
@@ -247,6 +255,9 @@ IMPORT_EXPORT_SKIP_ADMIN_CONFIRM = False
 # 不用 ManifestStaticFilesStorage，避免离线包个别 .map 文件缺失报错。
 STATIC_ROOT = Path(env('STATIC_ROOT', default=str(BASE_DIR / 'staticfiles')))
 MEDIA_ROOT = Path(env('MEDIA_ROOT', default=str(BASE_DIR / 'media')))
+# 项目自带的公共静态资源（例如 Logo）放这里，collectstatic 后由
+# Docker(Nginx) 与裸机(WhiteNoise) 两种模式的 /static/ 统一提供。
+STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_URL = '/static/'
 MEDIA_URL = '/media/'
 STORAGES = {
@@ -283,7 +294,7 @@ LOGGING = {
             },
         },
         'prod': {
-            '()': 'pythonjsonlogger.jsonlogger.JsonFormatter',
+            '()': 'pythonjsonlogger.json.JsonFormatter',
             'format': '%(asctime)s %(name)s %(levelname)s %(message)s %(pathname)s %(lineno)d %(funcName)s',
             'static_fields': {'project': PROJECT_NAME},
         },
@@ -388,8 +399,12 @@ SIMPLEUI_HOME_INFO = False
 SIMPLEUI_ANALYSIS = False
 SIMPLEUI_STATIC_OFFLINE = True
 
-_logo_file_path = MEDIA_ROOT / 'logo.png'
-if _logo_file_path.exists():
+# Logo 首选 static/img/logo.png（两种模式都能显示）；
+# 仅 Docker 模式兼容旧习惯的 media/logo.png（由 Nginx 托管 /media/）。
+# 裸机 DEBUG=False 时没有 Nginx，绝不能把 SIMPLEUI_LOGO 指向 /media/。
+if (BASE_DIR / 'static' / 'img' / 'logo.png').exists():
+    SIMPLEUI_LOGO = '/static/img/logo.png'
+elif not STANDALONE and (MEDIA_ROOT / 'logo.png').exists():
     SIMPLEUI_LOGO = '/media/logo.png'
 
 SIMPLEUI_ICON = {

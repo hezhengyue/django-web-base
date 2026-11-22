@@ -48,8 +48,16 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 - Celery 库保留以支持代码里的 `@shared_task`，但 broker 走 `memory://` 且任务同步执行，不需要 Redis。
 - SQLite 开启 WAL + `busy_timeout=20000` + `transaction_mode=IMMEDIATE`；数据文件在 `django/data/db.sqlite3`。
 - 静态文件由 WhiteNoise 托管（`collectstatic` 一次即可），SimpleUI 离线样式正常。
-- 没有反向代理时，**只读取 `REMOTE_ADDR`**，不信任 `X-Forwarded-For`。
-- 想用原生 HTTPS 又不装 Nginx：可用 Gunicorn 自签证书方式启动，并把 `.env` 的 `USE_HTTPS` 设为 `true`。
+- 自定义 Logo 放 `django/static/img/logo.png`：`/static/img/logo.png` 在 Docker(Nginx) 与裸机(WhiteNoise) 下都能显示；`media/` 只留给业务上传文件。
+- 没有反向代理时，**只读取 `REMOTE_ADDR`**，同时剥离 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Port`，防止 auditlog 记假 IP。
+- 想用原生 HTTPS 又不装 Nginx：优先在 Nginx 后终止 SSL；若用 Gunicorn 直挂自签证书，**必须单进程多线程**（多 worker 会同时切割 `app.log`，SQLite 并发写入也不稳）：
+
+  ```bash
+  gunicorn config.wsgi:application --bind 0.0.0.0:8800 \
+    --workers 1 --worker-class gthread --threads 8 \
+    --certfile=cert.pem --keyfile=key.pem
+  ```
+  同时把 `.env` 的 `USE_HTTPS` 设为 `true`。
 
 ## 3. 开发模式（Docker 基础设施 + 本地 `.venv`）
 
@@ -82,7 +90,8 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 - 生产环境拦截空/`django-insecure` 的 SECRET_KEY、`ALLOWED_HOSTS=*`、默认弱口令 `Postgres1234`/`Redis1234`。
 - `job_detail` 加 `staff_member_required`；任务详情只在未结束状态轮询，避免 `location.reload()` 死循环。
-- RealIPMiddleware 前移到 SecurityMiddleware 之后、Axes 之前；裸机直读 `REMOTE_ADDR`。
+- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头，裸机剥离全部代理头；AxesMiddleware 按官方文档放在列表最后。
+- UserResource 在 `before_import` 剔除全空行（django-import-export 4.4.6 没有 `SkipRow`），带隐藏空行的 Excel 不会再整批导入失败。
 - Job 管理页只读：禁止新增/编辑/删除，防止构造 POST 改任务状态。
 - HTML 邮件对 `username`/`password` 做 `html.escape()`；测试不再硬编码个人邮箱。
 - `/health/` 同时检查数据库连通性，失败返回 503。

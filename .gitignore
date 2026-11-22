@@ -40,6 +40,8 @@ db.sqlite3-journal
 # 📁 静态/媒体文件（开发生成）
 staticfiles/
 media/
+# 自定义 Logo 放 django/static/img/logo.png；如需入库用 git add -f
+django/static/img/logo.png
 
 # 📝 日志
 *.log

@@ -71,21 +71,22 @@ class UserResource(resources.ModelResource):
         # 使用事务
         use_transactions = True
 
+    def before_import(self, dataset, **kwargs):
+        """
+        导入前先把全空行从 dataset 删除。
+
+        django-import-export 4.4.6 没有 resources.SkipRow，在 before_import_row
+        里抛该异常会直接 AttributeError；且 tablib 空单元格多为 None，
+        str(None) == 'None' 会把空行误判成有效行。从后往前删避免索引错位。
+        """
+        for idx in range(len(dataset) - 1, -1, -1):
+            if all(not str(value or '').strip() for value in dataset[idx]):
+                del dataset[idx]
+
     def before_import_row(self, row, **kwargs):
         """
-        导入前处理每一行
+        导入前处理每一行（空行已在 before_import 中剔除）
         """
-
-        # =====================================
-        # 空行自动跳过
-        # =====================================
-        is_empty = all(
-            not str(value).strip()
-            for value in row.values()
-        )
-
-        if is_empty:
-            raise resources.SkipRow()
 
         # =====================================
         # username

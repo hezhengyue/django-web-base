@@ -2,6 +2,7 @@
 
 import time
 
+from django.conf import settings
 from django.core.mail import send_mail
 
 from jobs.handlers.base import BaseHandler
@@ -28,7 +29,7 @@ class MailHandler(BaseHandler):
         send_mail(
             subject='测试邮件',
             message='这是一个测试任务邮件',
-            from_email='admin@test.com',
+            from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[
                 'test@test.com'
             ],
