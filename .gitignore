@@ -1,0 +1,71 @@
+# .gitignore
+
+# 🔐 环境配置（敏感信息）
+.env
+.env.local
+!.env.example
+
+# 🔐 密钥/证书
+*.key
+*.pem
+*.crt
+
+# 🐍 Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv
+
+# 🗄️ 数据库
+db.sqlite3
+db.sqlite3-journal
+
+# 📁 静态/媒体文件（开发生成）
+staticfiles/
+media/
+
+# 📝 日志
+*.log
+logs/
+
+# 💻 IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 🐳 Docker
+.docker/
+docker-compose.override.yml
+
+# 📦 便携 Python 3.12（约 350MB / 4500 个文件，绝不入库）
+# 部署时把便携 Python 解压到 django/python3.12/，脚本会自动识别
+django/python3.12/
+
+# 🧪 临时校验环境 / Celery Beat 调度缓存 / 单机数据目录
+.venv-check/
+django/.venv/
+celerybeat-schedule
+django/celerybeat-schedule
+data/
+django/data/
+
+# 🔐 本地 TLS 证书（start.sh 自动生成）
+nginx/ssl/

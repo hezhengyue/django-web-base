@@ -1,0 +1,23 @@
+# 便携 Python 绝不进镜像构建上下文（约 350MB）
+python3.12/
+.venv/
+env/
+venv/
+
+__pycache__/
+*.pyc
+*.pyo
+*.so
+.env
+*.log
+logs/
+staticfiles/
+media/
+data/
+db.sqlite3
+celerybeat-schedule
+.git/
+.gitignore
+.idea/
+.vscode/
+*.md

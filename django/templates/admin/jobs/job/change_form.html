@@ -1,0 +1,45 @@
+{% extends "admin/change_form.html" %}
+
+{% block extrahead %}
+{{ block.super }}
+
+{# 只有未结束的任务才轮询；否则 location.reload() 会造成无限刷新死循环 #}
+{% if original.status == 'pending' or original.status == 'running' %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+
+    const jobId = "{{ original.id }}"
+    let timer = null
+
+    async function refreshJob() {
+        try {
+            const response = await fetch(`/jobs/${jobId}/`)
+            if (!response.ok) {
+                clearInterval(timer)
+                return
+            }
+
+            const data = await response.json()
+            const progressText = document.getElementById('job-progress-text')
+            if (progressText) {
+                progressText.textContent = `${data.progress}% (${data.current}/${data.total})`
+            }
+
+            // 任务结束：只停止轮询并刷新一次详情，不再重复 reload
+            if (['success', 'failed', 'cancelled'].includes(data.status)) {
+                clearInterval(timer)
+                location.reload()
+            }
+        } catch (e) {
+            console.error(e)
+            clearInterval(timer)
+        }
+    }
+
+    refreshJob()
+    timer = setInterval(refreshJob, 2000)
+})
+</script>
+{% endif %}
+
+{% endblock %}
