@@ -264,7 +264,9 @@ STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
-for _p in (STATIC_ROOT, MEDIA_ROOT):
+# static/ 也显式建目录：即便模板使用者删掉 static/img/.gitkeep，
+# 新克隆首次运行也不会触发 staticfiles.W004
+for _p in (STATIC_ROOT, MEDIA_ROOT, BASE_DIR / 'static'):
     _p.mkdir(parents=True, exist_ok=True)
 
 DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024

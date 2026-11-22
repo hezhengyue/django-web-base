@@ -1,5 +1,7 @@
 # django-web-base —— Django 双模式统一底座
 
+当前封板版本：**v1.0.0**（2026-11-22）。
+
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
 | 模式 | `STANDALONE` | 组成 | 适用 |
@@ -92,6 +94,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 - `job_detail` 加 `staff_member_required`；任务详情只在未结束状态轮询，避免 `location.reload()` 死循环。
 - RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头，裸机剥离全部代理头；AxesMiddleware 按官方文档放在列表最后。
 - UserResource 在 `before_import` 剔除全空行（django-import-export 4.4.6 没有 `SkipRow`），带隐藏空行的 Excel 不会再整批导入失败。
-- Job 管理页只读：禁止新增/编辑/删除，防止构造 POST 改任务状态。
+- Job 与 JobLog 管理页只读：禁止新增/编辑/删除，防止构造 POST 改任务/日志状态。
+- Excel 导入新用户密码留空（或只敲空格）时自动设为不可用密码，只能由管理员重置。
 - HTML 邮件对 `username`/`password` 做 `html.escape()`；测试不再硬编码个人邮箱。
 - `/health/` 同时检查数据库连通性，失败返回 503。

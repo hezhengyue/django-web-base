@@ -115,14 +115,13 @@ class UserResource(resources.ModelResource):
         # =====================================
         # password
         # =====================================
-        password = row.get('password')
+        # 先 strip 再判空：Excel 密码格里误敲空格等价于未填密码
+        password = str(row.get('password') or '').strip()
 
-        # password 为空 -> 不修改密码
-        if password in [None, '']:
+        # 密码为空 -> 不修改现有用户密码；新用户保存前设为不可用密码
+        if not password:
             row.pop('password', None)
             return
-
-        password = str(password).strip()
 
         # 临时用户对象
         temp_user = User(
@@ -154,6 +153,10 @@ class UserResource(resources.ModelResource):
         # phone 去空格
         if instance.phone:
             instance.phone = str(instance.phone).strip()
+
+        # 新用户导入时密码留空：设为不可用密码，只能由管理员重置
+        if not instance.password:
+            instance.set_unusable_password()
 
     def dehydrate_password(self, user):
         """
