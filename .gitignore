@@ -57,9 +57,13 @@ logs/
 .docker/
 docker-compose.override.yml
 
-# 📦 便携 Python 3.12（约 350MB / 4500 个文件，绝不入库）
-# 部署时把便携 Python 解压到 django/python3.12/，脚本会自动识别
+# 📦 便携 Python 运行时（约 350MB / 4500 个文件，绝不入库）
+# 推荐解压到 runtime/python/；旧路径 django/python3.12/ 仍兼容
+runtime/python/
 django/python3.12/
+
+# 📦 离线 wheel 仓库（由 ./start.sh wheel:download 生成）
+wheelhouse/
 
 # 🧪 临时校验环境 / Celery Beat 调度缓存 / 单机数据目录
 .venv-check/

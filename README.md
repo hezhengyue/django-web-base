@@ -1,6 +1,6 @@
 # django-web-base —— Django 双模式统一底座
 
-当前封板版本：**v1.0.0**（2026-11-22）。
+当前版本：**v1.1.0**（2026-11-23）。v1.0.0 为基础封板；本版新增运行时目录分离与离线 wheel 安装。
 
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
@@ -32,7 +32,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ## 2. 裸机便携模式
 
-便携 Python **不进 Git**。把它解压到 `django/python3.12/`（目录里应有 `bin/python3.12`），脚本会自动识别该解释器。
+便携 Python **不进 Git**。推荐解压到 `runtime/python/`（确保 `runtime/python/bin/python3.12` 可执行）；旧路径 `django/python3.12/` 仍兼容。目录名不带版本号，升级 Python 时替换整个 `runtime/python/` 即可，解释器文件名 `python3.12` 不要改。
 
 ```bash
 # .env 中设置：
@@ -45,6 +45,41 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh standalone:dev    # 调试用 runserver
 ./start.sh standalone:check  # django check
 ```
+
+### 2.1 安装 / 新增 pip 包
+
+裸机依赖统一写在 `django/requirements-standalone.txt`。**不要只在机器上直接 `pip install 包名`**，否则换机器或重建运行时会丢：
+
+```bash
+# 编辑 requirements-standalone.txt 追加包并锁版本，然后：
+./start.sh standalone:install
+```
+
+`standalone:install` 会优先使用 `runtime/python/`（或旧路径）里的便携 Python；pip 被裁剪时自动用 `ensurepip` 恢复。
+
+### 2.2 离线安装（目标机无外网）
+
+先在联网机器下载 wheel：
+
+```bash
+./start.sh wheel:download
+# 默认按目标 runtime 下载（Linux x86_64 / CPython 3.12）：
+# --platform manylinux2014_x86_64 --python-version 3.12 --abi cp312 --only-binary=:all:
+# 想按构建机当前平台下载时：WHEEL_PLATFORM=native ./start.sh wheel:download
+```
+
+把生成的 `wheelhouse/` 整个拷到目标机项目根目录，再执行：
+
+```bash
+./start.sh standalone:install
+# 检测到 wheelhouse/*.whl 时自动：
+# pip install --no-index --find-links wheelhouse -r requirements-standalone.txt
+```
+
+可用变量覆盖：`WHEEL_DIR`（默认 `wheelhouse`）、`WHEEL_PLATFORM`、`WHEEL_PYTHON`、`WHEEL_ABI`、`WHEEL_IMPL`。
+
+- `wheel:download` 属于构建机操作，优先使用宿主机 `python3`/`python`，Windows 上也能直接跑，不会去执行目标机的 `runtime/python`。
+- `django-simpleui` 只发布 sdist，脚本会自动下载并构建成 `py3-none-any` wheel；`wheelhouse` 的平台和 Python 版本必须与目标机一致。
 
 - 依赖见 `django/requirements-standalone.txt`：无 psycopg、无 django-redis，不装 PostgreSQL/Redis/Nginx。
 - Celery 库保留以支持代码里的 `@shared_task`，但 broker 走 `memory://` 且任务同步执行，不需要 Redis。
@@ -81,12 +116,16 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 | `DATA_DIR` | `django/data` | SQLite 与文件缓存目录 |
 | `STANDALONE_HOST/PORT/THREADS` | `0.0.0.0/8800/8` | Waitress 监听参数 |
 | `LOG_DIR/STATIC_ROOT/MEDIA_ROOT` | `django/{logs,staticfiles,media}` | compose 与裸机共用 |
+| `WHEEL_DIR` | `wheelhouse` | `wheel:download` 输出目录，也是离线安装来源 |
+| `WHEEL_PLATFORM` | `manylinux2014_x86_64` | 目标平台；`native` 表示按构建机当前平台 |
+| `WHEEL_PYTHON` / `WHEEL_ABI` | `3.12` / `cp312` | 跨平台下载的目标版本 |
 
 ## 5. 便携 Python 与 Git
 
-- 便携 Python 约 **350MB / 4500 个文件**，由 `.gitignore` 的 `django/python3.12/` 和 `.dockerignore` 的 `python3.12/` 双重排除：既不会进 Git，也不会进 Docker 构建上下文。
-- 提交仓库前可用 `git status --short` 确认没有 `python3.12/`、`data/`、`logs/`、`staticfiles/`、`nginx/ssl/` 等生成物。
-- 新机器恢复：clone 仓库 → 放好便携 Python → `.env` 设 `STANDALONE=True` → `./start.sh standalone:init`。
+- 便携 Python 约 **350MB / 4500 个文件**，放在 `runtime/python/`（旧路径 `django/python3.12/` 兼容）。`.gitignore` 排除 `runtime/python/` 与 `django/python3.12/`；运行时不进 Git，也不再进入 `django/` 的 Docker 构建上下文。
+- `wheelhouse/` 同样忽略；离线部署时随包拷贝即可。
+- 提交仓库前可用 `git status --short` 确认没有 `runtime/python/`、`wheelhouse/`、`data/`、`logs/`、`staticfiles/`、`nginx/ssl/` 等生成物。
+- 新机器恢复：clone 仓库 → 放好 `runtime/python/` → `.env` 设 `STANDALONE=True` → `./start.sh standalone:init`。
 
 ## 6. 已内置的安全基线
 
