@@ -13,7 +13,7 @@ from audit.models import AuditLog
 
 
 class Command(BaseCommand):
-    help = '清理过期审计记录（走唯一删除通道，保留 audit.expire 自留痕）'
+    help = '清理过期审计记录（走唯一删除通道，保留 expire 自留痕）'
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -33,8 +33,7 @@ class Command(BaseCommand):
         if days < 0:
             raise CommandError('--days 不能为负数')
         before = timezone.now() - timedelta(days=days)
-        qs = AuditLog.objects.filter(created_at__lt=before).exclude(action='audit.expire')
-        count = qs.count()
+        count = AuditLog.objects.expirable(before).count()
         if options['dry_run']:
             self.stdout.write(f'[dry-run] 将清理 {count} 条 {before:%Y-%m-%d %H:%M} 之前的审计记录')
             return

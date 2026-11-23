@@ -10,11 +10,41 @@ class AuditLogImmutable(Exception):
     """审计记录不可变：任何修改或删除尝试都抛出此异常。"""
 
 
+class AuditEventType(models.TextChoices):
+    """强约束事件分类：business / security / system，数据库 CHECK 同步拦截。"""
+
+    BUSINESS = 'business', '业务操作'
+    SECURITY = 'security', '安全事件'
+    SYSTEM = 'system', '系统事件'
+
+
+class AuditAction:
+    """标准动作常量（弱约束）：供复用，业务派生动词不受限制。"""
+
+    CREATE = 'create'
+    UPDATE = 'update'
+    DELETE = 'delete'
+    BULK_DELETE = 'bulk_delete'
+    LOGIN = 'login'
+    LOGOUT = 'logout'
+    LOGIN_FAILED = 'login_failed'
+    LOCKOUT = 'lockout'
+    PASSWORD_CHANGE = 'password_change'
+    PERMISSION_CHANGE = 'permission_change'
+    EXPORT = 'export'
+    EXECUTE = 'execute'
+    EXPIRE = 'expire'
+
+
+AUDIT_MODULE = '审计'
+AUTH_MODULE = '认证'
+
+
 class AuditLogQuerySet(models.QuerySet):
     """审计记录查询集：update/bulk_update/delete 及 upsert 一律禁止。
 
     唯一合法的删除通道是 expire_audit_logs()，它直接调父类 delete 绕过拦截，
-    并写一条 audit.expire 自留痕。
+    并写一条 (system, 审计, expire) 自留痕。
     """
 
     def update(self, **kwargs):
@@ -32,8 +62,20 @@ class AuditLogQuerySet(models.QuerySet):
     def delete(self):
         raise AuditLogImmutable('审计记录不可 delete，清理请用 expire_audit_logs()')
 
+    def expirable(self, before):
+        """过期候选集合：仅豁免审计模块自己的 expire 自留痕。
+
+        三元组同时命中 (system, 审计, expire) 才豁免，业务层自己写的
+        (business, 令牌, expire) 仍按普通记录清理。
+        """
+        return self.filter(created_at__lt=before).exclude(
+            event_type=AuditEventType.SYSTEM,
+            module=AUDIT_MODULE,
+            action=AuditAction.EXPIRE,
+        )
+
     def expire_audit_logs(self, *, before=None, days=None):
-        """清理过期审计记录，并留一条 audit.expire 自留痕。
+        """清理过期审计记录，并留一条 (system, 审计, expire) 自留痕。
 
         绕过本 QuerySet 的 delete 拦截走底层删除；自留痕本身排除在清理范围外，
         避免下次清理把自己的痕迹吃掉。返回实际删除条数。
@@ -44,7 +86,7 @@ class AuditLogQuerySet(models.QuerySet):
             if days < 0:
                 raise ValueError('审计保留天数 days 不能为负数')
             before = timezone.now() - timedelta(days=days)
-        qs = self.filter(created_at__lt=before).exclude(action='audit.expire')
+        qs = self.expirable(before)
         # 删除与留痕放在同一事务：留痕失败时回滚删除，避免出现「日志已删但无清理记录」。
         with transaction.atomic():
             # 直接调父类实现，绕过子类 future 的 delete 拦截。
@@ -53,7 +95,8 @@ class AuditLogQuerySet(models.QuerySet):
             # 局部导入避免 services -> models 循环导入。
             from .services import audit_log
             entry = audit_log(
-                action='audit.expire', module='审计',
+                action=AuditAction.EXPIRE, event_type=AuditEventType.SYSTEM,
+                module=AUDIT_MODULE,
                 message=f'清理 {deleted} 条 {before:%Y-%m-%d %H:%M} 之前的审计记录',
                 extra={'deleted': deleted, 'before': before.isoformat()},
             )
@@ -84,9 +127,14 @@ class AuditLog(models.Model):
         verbose_name='操作人',
     )
     actor_name = models.CharField(max_length=150, blank=True, default='', db_index=True, verbose_name='操作人快照')
-    # action / module / object_type 已分别被 (action, created_at)、
-    # (module, created_at)、(object_type, object_id, created_at) 复合索引覆盖，
-    # 不再单独建索引，避免每次写审计多维护三棵无用 B-Tree。
+    event_type = models.CharField(
+        max_length=20,
+        choices=AuditEventType.choices,
+        default=AuditEventType.BUSINESS,
+        verbose_name='事件分类',
+    )
+    # event_type / action / module / object_type 均已落入下面的复合索引，
+    # 不再单独建索引，避免每次写审计多维护无用 B-Tree。
     action = models.CharField(max_length=50, verbose_name='动作')
     module = models.CharField(max_length=100, blank=True, default='', verbose_name='模块')
     object_type = models.CharField(max_length=100, blank=True, default='', verbose_name='对象类型')
@@ -111,6 +159,13 @@ class AuditLog(models.Model):
             models.Index(fields=['module', 'created_at'], name='audit_module_created_idx'),
             # object_type / object_id 几乎总是联合查，合并为单一复合索引。
             models.Index(fields=['object_type', 'object_id', 'created_at'], name='audit_obj_created_idx'),
+            models.Index(fields=['event_type', 'created_at'], name='audit_type_created_idx'),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(event_type__in=AuditEventType.values),
+                name='audit_event_type_valid',
+            ),
         ]
 
     def save(self, *args, **kwargs):

@@ -1,7 +1,7 @@
 """审计后台：AuditModelAdmin 供业务 Admin 继承；AuditLogAdmin 严格只读。"""
 from django.contrib import admin
 
-from .models import AuditLog
+from .models import AuditAction, AuditEventType, AuditLog
 from .services import audit_log, export_audit_csv
 from .utils import m2m_changes, model_to_changes, object_info
 
@@ -37,27 +37,44 @@ class AuditModelAdmin(admin.ModelAdmin):
         super().save_model(request, obj, form, change)
 
         module = self._module_name()
-        action = 'update' if change else 'create'
-        changes = model_to_changes(old_obj, obj, changed, self.audit_exclude_fields)
-        # 纯改 M2M / 纯改权限标量时没有标量 diff，空 update 由 save_related
-        # 或下面的 permission_change 记录，不必再写一条 changes={} 的日志。
-        if not (change and not changes):
+        all_changes = model_to_changes(old_obj, obj, changed, self.audit_exclude_fields)
+        if not change:
+            # 新建只写一条 business/create，changes 保留全部标量变更。
             audit_log(
-                request=request, action=action, module=module, instance=obj,
-                changes=changes,
-                message=f'{action} {self.model._meta.verbose_name}',
+                request=request, action=AuditAction.CREATE,
+                event_type=AuditEventType.BUSINESS, module=module, instance=obj,
+                changes=all_changes,
+                message=f'{AuditAction.CREATE} {self.model._meta.verbose_name}',
                 extra={'admin': True},
             )
+            return
+
         # 密码变更由 audit.signals 的 pre_save 统一捕获（含自助改密/代码改密），
         # 此处不再用 form.changed_data——UserAdmin 的 password 是只读哈希框，永远不进 changed_data。
-        if not change:
-            return
+        # 权限标量单独拆成 security/permission_change，避免同一字段被两条日志重复记录。
         scalar_permission_fields = {'is_superuser', 'is_staff', 'is_active'}
-        if scalar_permission_fields.intersection(changed):
+        business_changes = {
+            name: value for name, value in all_changes.items()
+            if name not in scalar_permission_fields
+        }
+        security_changes = {
+            name: value for name, value in all_changes.items()
+            if name in scalar_permission_fields
+        }
+        if business_changes:
             audit_log(
-                request=request, action='permission_change', module='安全事件',
-                instance=obj, message='权限被修改', event_type='security',
-                extra={'admin': True, 'fields': sorted(scalar_permission_fields.intersection(changed))},
+                request=request, action=AuditAction.UPDATE,
+                event_type=AuditEventType.BUSINESS, module=module, instance=obj,
+                changes=business_changes,
+                message=f'{AuditAction.UPDATE} {self.model._meta.verbose_name}',
+                extra={'admin': True},
+            )
+        if security_changes:
+            audit_log(
+                request=request, action=AuditAction.PERMISSION_CHANGE,
+                event_type=AuditEventType.SECURITY, module=module, instance=obj,
+                changes=security_changes, message='权限被修改',
+                extra={'admin': True, 'fields': sorted(security_changes)},
             )
 
     def save_related(self, request, form, formsets, change):
@@ -75,24 +92,40 @@ class AuditModelAdmin(admin.ModelAdmin):
                 collected[name] = delta
         if not collected:
             return
+        # 权限组/权限项按 security 记录，普通多对多按 business 记录，互不混杂。
         security_fields = {'groups', 'user_permissions'}
-        is_security = bool(security_fields.intersection(collected))
-        audit_log(
-            request=request,
-            action='permission_change' if is_security else 'update',
-            module='安全事件' if is_security else self._module_name(),
-            instance=obj, message='多对多关联被修改',
-            event_type='security' if is_security else None,
-            changes=collected,
-            extra={'admin': True, 'm2m': True},
-        )
+        security_changes = {
+            name: delta for name, delta in collected.items()
+            if name in security_fields
+        }
+        business_changes = {
+            name: delta for name, delta in collected.items()
+            if name not in security_fields
+        }
+        if security_changes:
+            audit_log(
+                request=request, action=AuditAction.PERMISSION_CHANGE,
+                event_type=AuditEventType.SECURITY, module=self._module_name(),
+                instance=obj, changes=security_changes,
+                message='权限关联被修改',
+                extra={'admin': True, 'm2m': True},
+            )
+        if business_changes:
+            audit_log(
+                request=request, action=AuditAction.UPDATE,
+                event_type=AuditEventType.BUSINESS, module=self._module_name(),
+                instance=obj, changes=business_changes,
+                message='多对多关联被修改',
+                extra={'admin': True, 'm2m': True},
+            )
 
     def delete_model(self, request, obj):
         object_type, object_id, object_repr = object_info(obj)
         module = self._module_name()
         super().delete_model(request, obj)
         audit_log(
-            request=request, action='delete', module=module,
+            request=request, action=AuditAction.DELETE,
+            event_type=AuditEventType.BUSINESS, module=module,
             object_type=object_type, object_id=object_id, object_repr=object_repr,
             message=f'delete {self.model._meta.verbose_name}', extra={'admin': True},
         )
@@ -102,7 +135,8 @@ class AuditModelAdmin(admin.ModelAdmin):
         snapshots = [object_info(obj) for obj in queryset]
         super().delete_queryset(request, queryset)
         audit_log(
-            request=request, action='bulk_delete', module=module,
+            request=request, action=AuditAction.BULK_DELETE,
+            event_type=AuditEventType.BUSINESS, module=module,
             message=f'批量删除 {len(snapshots)} 条',
             extra={
                 'admin': True,
@@ -120,10 +154,10 @@ class AuditLogAdmin(admin.ModelAdmin):
     """审计记录后台：只读 + 筛选 + 分页，不允许任何人改历史。"""
 
     list_display = (
-        'created_at', 'actor_name', 'action', 'module',
+        'created_at', 'actor_name', 'event_type', 'action', 'module',
         'object_repr', 'remote_addr', 'short_message',
     )
-    list_filter = ('action', 'module', 'created_at')
+    list_filter = ('event_type', 'action', 'module', 'created_at')
     search_fields = (
         'actor_name', 'action', 'module', 'object_type',
         'object_id', 'object_repr', 'message', 'request_id', 'remote_addr',

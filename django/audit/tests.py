@@ -1,4 +1,6 @@
 """独立审计 app 单测：入口、脱敏、上下文、Admin、信号、清理。"""
+import csv
+import json
 from datetime import timedelta
 from io import StringIO
 from unittest.mock import Mock, patch
@@ -17,8 +19,14 @@ from django.utils import timezone
 
 from audit.admin import AuditLogAdmin, AuditModelAdmin
 from audit.middleware import AuditContextMiddleware, get_current_request
-from audit.models import AuditLog, AuditLogImmutable
-from audit.services import audit_log, export_audit_csv, query_audit_logs
+from audit.models import (
+    AUDIT_MODULE, AUTH_MODULE, AuditAction, AuditEventType,
+    AuditLog, AuditLogImmutable,
+)
+from audit.services import (
+    CSV_FIELDS, CSV_HEADER, audit_log, build_audit_queryset,
+    export_audit_csv, query_audit_logs,
+)
 from audit.tasks import clean_old_audit_logs
 from audit.utils import model_to_changes, sanitize_changes, sanitize_value, serialize_value
 
@@ -91,7 +99,7 @@ class AuditLogServiceTest(TestCase):
 
     def test_sensitive_fields_are_masked(self):
         entry = audit_log(
-            action='update', module='安全事件',
+            action='update', module=AUTH_MODULE,
             changes={
                 'password': 'secret-hash',
                 'phone': {'old': '138', 'new': '139'},
@@ -152,6 +160,44 @@ class AuditLogServiceTest(TestCase):
         self.assertNotIn('oldpass', str(entry.changes))
         self.assertNotIn('newpass', str(entry.changes))
 
+    def test_event_type_defaults_to_business_without_warning(self):
+        with patch('audit.services.logger.warning') as warn:
+            default_entry = audit_log(action='x')
+            none_entry = audit_log(action='x', event_type=None)
+            blank_entry = audit_log(action='x', event_type='')
+        warn.assert_not_called()
+        for entry in (default_entry, none_entry, blank_entry):
+            self.assertEqual(entry.event_type, AuditEventType.BUSINESS)
+            self.assertNotIn('event_type', entry.extra)
+
+    def test_illegal_event_type_warns_and_downgrades(self):
+        with patch('audit.services.logger.warning') as warn:
+            entry = audit_log(action='x', event_type='hacker', extra={'keep': 1})
+        warn.assert_called_once()
+        self.assertEqual(entry.event_type, AuditEventType.BUSINESS)
+        self.assertEqual(entry.extra, {'keep': 1})
+        self.assertNotIn('event_type', entry.extra)
+
+    def test_event_type_check_constraint_rejects_unknown_value(self):
+        # 绕过统一入口直接写非法值，必须由数据库 CHECK 拒绝。
+        with transaction.atomic():
+            with self.assertRaises(IntegrityError):
+                AuditLog.objects.create(action='x', event_type='invalid')
+
+    def test_non_finite_float_becomes_json_safe_string(self):
+        result = sanitize_value({
+            'nan': float('nan'),
+            'inf': float('inf'),
+            'ninf': float('-inf'),
+            'normal': 1.5,
+        })
+        self.assertEqual(result['nan'], 'nan')
+        self.assertEqual(result['inf'], 'inf')
+        self.assertEqual(result['ninf'], '-inf')
+        self.assertEqual(result['normal'], 1.5)
+        # 字符串化后整棵结构可被 JSON 序列化，PG JSONB 不会拒绝。
+        json.dumps(result)
+
     def test_admin_list_display_and_permissions(self):
         model_admin = AuditLogAdmin(AuditLog, admin.site)
         request = self._request()
@@ -160,6 +206,8 @@ class AuditLogServiceTest(TestCase):
         self.assertFalse(model_admin.has_delete_permission(request))
         self.assertIn('created_at', model_admin.list_display)
         self.assertIn('remote_addr', model_admin.list_display)
+        self.assertIn('event_type', model_admin.list_display)
+        self.assertIn('event_type', model_admin.list_filter)
         self.assertEqual(model_admin.ordering, ('-created_at',))
 
 
@@ -272,6 +320,7 @@ class AuditAdminMixinTest(TestCase):
         self.request.audit_request_id = 'req-admin'
         from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
         self.model_admin = AuditModelAdmin(get_user_model(), admin.site)
+        self.model_admin.audit_module = '用户管理'
         self.assertTrue(issubclass(BaseUserAdmin, admin.ModelAdmin))
 
     def test_save_model_records_changes_and_security_events(self):
@@ -287,6 +336,66 @@ class AuditAdminMixinTest(TestCase):
         self.assertNotIn('password', audit.first().changes)
         self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
         self.assertTrue(AuditLog.objects.filter(action='permission_change').exists())
+
+    def test_scalar_permission_changes_are_split_from_business(self):
+        self.user.phone = '13900000000'
+        self.user.is_staff = False
+        form = Mock(changed_data=['phone', 'is_staff'])
+        self.model_admin.save_model(self.request, self.user, form, True)
+
+        update = AuditLog.objects.get(action=AuditAction.UPDATE)
+        self.assertEqual(update.event_type, AuditEventType.BUSINESS)
+        self.assertEqual(update.module, '用户管理')
+        self.assertEqual(set(update.changes), {'phone'})
+
+        permission = AuditLog.objects.get(action=AuditAction.PERMISSION_CHANGE)
+        self.assertEqual(permission.event_type, AuditEventType.SECURITY)
+        self.assertEqual(permission.module, '用户管理')
+        self.assertEqual(set(permission.changes), {'is_staff'})
+        self.assertEqual(permission.changes['is_staff']['old'], True)
+        self.assertEqual(permission.changes['is_staff']['new'], False)
+        self.assertEqual(permission.extra['fields'], ['is_staff'])
+
+    def test_permission_only_change_has_no_business_update(self):
+        self.user.is_staff = False
+        form = Mock(changed_data=['is_staff'])
+        self.model_admin.save_model(self.request, self.user, form, True)
+        self.assertFalse(AuditLog.objects.filter(action=AuditAction.UPDATE).exists())
+        self.assertTrue(AuditLog.objects.filter(
+            action=AuditAction.PERMISSION_CHANGE,
+            event_type=AuditEventType.SECURITY,
+        ).exists())
+
+    def test_mixed_m2m_splits_security_and_business(self):
+        from django.contrib.auth.models import Group
+        group = Group.objects.create(name='ops')
+
+        class FakeField:
+            def __init__(self, name):
+                self.name = name
+
+        fields = [FakeField('groups'), FakeField('tags')]
+        form = Mock(changed_data=[], instance=self.user)
+
+        def fake_m2m(old_pks, obj, name, exclude_fields):
+            return {'added': [str(group.pk)]} if name in {'groups', 'tags'} else {}
+
+        with patch.object(get_user_model()._meta, 'many_to_many', fields), \
+                patch('audit.admin.m2m_changes', side_effect=fake_m2m):
+            self.model_admin.save_related(self.request, form, [], True)
+
+        permission = AuditLog.objects.get(action=AuditAction.PERMISSION_CHANGE)
+        self.assertEqual(permission.event_type, AuditEventType.SECURITY)
+        self.assertEqual(permission.module, '用户管理')
+        self.assertIn('groups', permission.changes)
+        self.assertNotIn('tags', permission.changes)
+        self.assertEqual(permission.message, '权限关联被修改')
+
+        business = AuditLog.objects.get(action=AuditAction.UPDATE)
+        self.assertEqual(business.event_type, AuditEventType.BUSINESS)
+        self.assertIn('tags', business.changes)
+        self.assertNotIn('groups', business.changes)
+        self.assertEqual(business.message, '多对多关联被修改')
 
     def test_create_with_m2m_records_added_groups(self):
         """Admin 新建时勾选 M2M 也要记 audit，不能只在 change=True 时记。"""
@@ -356,18 +465,25 @@ class AuditSignalTest(TestCase):
 
     def test_login_logout_failed_signals(self):
         user_logged_in.send(sender=self.__class__, request=self.request, user=self.user)
-        login_log = AuditLog.objects.get(action='login')
+        login_log = AuditLog.objects.get(action=AuditAction.LOGIN)
+        self.assertEqual(login_log.actor, self.user)
         self.assertEqual(login_log.actor_name, 'dave')
+        self.assertEqual(login_log.event_type, AuditEventType.SECURITY)
+        self.assertEqual(login_log.module, AUTH_MODULE)
 
         user_logged_out.send(sender=self.__class__, request=self.request, user=self.user)
-        self.assertTrue(AuditLog.objects.filter(action='logout').exists())
+        logout_log = AuditLog.objects.get(action=AuditAction.LOGOUT)
+        self.assertEqual(logout_log.actor, self.user)
+        self.assertEqual(logout_log.actor_name, 'dave')
+        self.assertEqual(logout_log.event_type, AuditEventType.SECURITY)
+        self.assertEqual(logout_log.module, AUTH_MODULE)
 
         user_login_failed.send(
             sender=self.__class__,
             credentials={'username': 'dave', 'password': 'must-not-be-logged'},
             request=self.request,
         )
-        failed = AuditLog.objects.get(action='login_failed')
+        failed = AuditLog.objects.get(action=AuditAction.LOGIN_FAILED)
         self.assertEqual(failed.object_repr, 'dave')
         self.assertNotIn('must-not-be-logged', failed.message)
         self.assertNotIn('must-not-be-logged', str(failed.extra))
@@ -404,25 +520,38 @@ class AuditSignalTest(TestCase):
             sender=self.__class__, request=self.request,
             username='dave', ip_address='203.0.113.7',
         )
-        locked = AuditLog.objects.get(action='lockout')
+        locked = AuditLog.objects.get(action=AuditAction.LOCKOUT)
         self.assertEqual(locked.remote_addr, '203.0.113.7')
-        self.assertEqual(locked.extra['event_type'], 'security')
+        self.assertEqual(locked.event_type, AuditEventType.SECURITY)
+        self.assertEqual(locked.module, AUTH_MODULE)
+        self.assertNotIn('event_type', locked.extra)
 
 
 class AuditQueryAndExportTest(TestCase):
 
     def setUp(self):
         self.user = get_user_model().objects.create_user(username='erin', password='pass12345')
-        audit_log(action='login', module='安全事件', actor=self.user, message='登录成功')
-        audit_log(action='update', module='用户管理', actor='admin', message='=1+1 危险公式')
+        audit_log(
+            action=AuditAction.LOGIN, event_type=AuditEventType.SECURITY,
+            module=AUTH_MODULE, actor=self.user, message='登录成功',
+        )
+        audit_log(
+            action=AuditAction.UPDATE, event_type=AuditEventType.BUSINESS,
+            module='用户管理', actor='admin', message='=1+1 危险公式',
+        )
 
     def test_query_filters(self):
-        self.assertEqual(query_audit_logs(action='login').count(), 1)
+        self.assertEqual(query_audit_logs(action=AuditAction.LOGIN).count(), 1)
         self.assertEqual(query_audit_logs(actor='admin').count(), 1)
-        self.assertEqual(query_audit_logs(module='安全').count(), 1)
+        self.assertEqual(query_audit_logs(module='认证').count(), 1)
         self.assertEqual(query_audit_logs(q='危险').count(), 1)
         self.assertEqual(query_audit_logs(since='2999-01-01').count(), 0)
         self.assertEqual(len(query_audit_logs(limit=9999)), 2)
+
+    def test_event_type_filters(self):
+        self.assertEqual(query_audit_logs(event_type=AuditEventType.SECURITY).count(), 1)
+        self.assertEqual(build_audit_queryset(event_type=AuditEventType.BUSINESS).count(), 1)
+        self.assertEqual(build_audit_queryset(event_type=AuditEventType.SYSTEM).count(), 0)
 
     def test_csv_bom_and_formula_neutralized(self):
         response = export_audit_csv(query_audit_logs())
@@ -438,9 +567,27 @@ class AuditQueryAndExportTest(TestCase):
         request.audit_request_id = 'req-export'
         response = export_audit_csv(query_audit_logs(), request=request)
         content = b''.join(response.streaming_content).decode('utf-8-sig')
-        self.assertTrue(AuditLog.objects.filter(action='audit.export').exists())
+        entry = AuditLog.objects.get(action=AuditAction.EXPORT)
+        self.assertEqual(entry.event_type, AuditEventType.SECURITY)
+        self.assertEqual(entry.module, AUDIT_MODULE)
         # 自审计不能混进本次跨页全选导出的结果。
-        self.assertNotIn('audit.export', content)
+        self.assertNotIn(AuditAction.EXPORT, content)
+
+    def test_csv_has_aligned_event_type_column(self):
+        request = RequestFactory().post('/admin/audit/auditlog/')
+        request.user = self.user
+        request.audit_request_id = 'req-export-align'
+        response = export_audit_csv(query_audit_logs(), request=request)
+        content = b''.join(response.streaming_content).decode('utf-8-sig')
+        rows = list(csv.reader(StringIO(content)))
+        self.assertEqual(tuple(rows[0]), CSV_HEADER)
+        self.assertEqual(len(CSV_HEADER), len(CSV_FIELDS))
+        for row in rows[1:]:
+            self.assertEqual(len(row), len(CSV_HEADER))
+        type_idx = CSV_HEADER.index('事件分类')
+        action_idx = CSV_HEADER.index('动作')
+        self.assertIn(AuditEventType.SECURITY, [row[type_idx] for row in rows[1:]])
+        self.assertNotIn(AuditAction.EXPORT, [row[action_idx] for row in rows[1:]])
 
     def test_csv_time_is_localized(self):
         from django.utils import timezone as tz
@@ -491,7 +638,7 @@ class AuditPurgeCommandTest(TestCase):
         out = StringIO()
         call_command('audit_purge', days=0, stdout=out)
         self.assertFalse(AuditLog.objects.filter(action='old').exists())
-        self.assertTrue(AuditLog.objects.filter(action='audit.expire').exists())
+        self.assertTrue(AuditLog.objects.filter(action=AuditAction.EXPIRE).exists())
 
 
 class CleanOldAuditLogsTest(TestCase):
@@ -507,8 +654,25 @@ class CleanOldAuditLogsTest(TestCase):
         self.assertEqual(deleted, 1)
         self.assertTrue(AuditLog.objects.filter(action='recent').exists())
         self.assertFalse(AuditLog.objects.filter(action='old').exists())
-        marker = AuditLog.objects.get(action='audit.expire')
+        marker = AuditLog.objects.get(action=AuditAction.EXPIRE)
+        self.assertEqual(marker.event_type, AuditEventType.SYSTEM)
+        self.assertEqual(marker.module, AUDIT_MODULE)
         self.assertEqual(marker.extra['deleted'], 1)
+
+    def test_business_expire_records_are_cleaned_but_audit_marker_kept(self):
+        old = timezone.now() - timedelta(days=2)
+        AuditLog.objects.create(
+            action=AuditAction.EXPIRE, event_type=AuditEventType.BUSINESS,
+            module='令牌', created_at=old,
+        )
+        AuditLog.objects.create(
+            action=AuditAction.EXPIRE, event_type=AuditEventType.SYSTEM,
+            module=AUDIT_MODULE, created_at=old, message='旧清理留痕',
+        )
+        deleted = AuditLog.objects.expire_audit_logs(days=1)
+        self.assertEqual(deleted, 1)
+        self.assertFalse(AuditLog.objects.filter(module='令牌', action=AuditAction.EXPIRE).exists())
+        self.assertTrue(AuditLog.objects.filter(message='旧清理留痕').exists())
 
     @override_settings(AUDIT_RETENTION_DAYS=30)
     def test_default_days_from_settings(self):

@@ -16,6 +16,7 @@ class UserAdmin(AuditModelAdmin, BaseUserAdmin):
     """原生 Django UserAdmin + 统一审计，不依赖任何第三方 Admin/插件。"""
 
     audit_exclude_fields = ('password', 'last_login')
+    audit_module = '用户管理'
 
     list_display = ('username', 'email', 'phone', 'is_staff', 'is_active', 'date_joined')
     list_filter = ('is_staff', 'is_superuser', 'is_active', 'groups', 'date_joined')

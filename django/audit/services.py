@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
 from .middleware import get_current_request
-from .models import AuditLog
+from .models import AUDIT_MODULE, AuditAction, AuditEventType, AuditLog
 from .utils import object_info, sanitize_value
 
 logger = logging.getLogger('audit')
@@ -23,9 +23,9 @@ logger = logging.getLogger('audit')
 MAX_MESSAGE_LENGTH = 8000
 MAX_QUERY_LIMIT = 2000
 MAX_EXPORT_ROWS = 50000
-CSV_HEADER = ('时间', '操作人', '来源IP', '动作', '模块', '对象', '描述')
+CSV_HEADER = ('时间', '操作人', '来源IP', '事件分类', '动作', '模块', '对象', '描述')
 CSV_FIELDS = (
-    'created_at', 'actor_name', 'remote_addr', 'action',
+    'created_at', 'actor_name', 'remote_addr', 'event_type', 'action',
     'module', 'object_repr', 'message',
 )
 
@@ -59,7 +59,8 @@ def _parse_time(value, *, end=False):
     return _as_aware(parsed)
 
 
-def build_audit_queryset(*, since=None, until=None, actor='', action='', module='', q=''):
+def build_audit_queryset(*, since=None, until=None, actor='', action='',
+                         module='', event_type='', q=''):
     """构造筛选后的未切片 QuerySet，调用方可继续 .filter() / 分页 / 导出。"""
     qs = AuditLog.objects.all()
     start = _parse_time(since)
@@ -74,6 +75,8 @@ def build_audit_queryset(*, since=None, until=None, actor='', action='', module=
         qs = qs.filter(action__icontains=action)
     if module:
         qs = qs.filter(module__icontains=module)
+    if event_type:
+        qs = qs.filter(event_type=event_type)
     if q:
         qs = qs.filter(
             Q(actor_name__icontains=q) | Q(remote_addr__icontains=q) |
@@ -86,14 +89,15 @@ def build_audit_queryset(*, since=None, until=None, actor='', action='', module=
 
 
 def query_audit_logs(*, since=None, until=None, actor='', action='', module='',
-                     q='', limit=200):
+                     event_type='', q='', limit=200):
     """按条件查询并按 -created_at 排序，返回已限制条数的 QuerySet。
 
     需要继续 filter / 分页 / 导出时用 build_audit_queryset()。
     仅提供 limit（UUID 主键不支持 id < last_id 游标），上限 2000。
     """
     qs = build_audit_queryset(
-        since=since, until=until, actor=actor, action=action, module=module, q=q,
+        since=since, until=until, actor=actor, action=action, module=module,
+        event_type=event_type, q=q,
     )
     return qs[:max(1, min(int(limit), MAX_QUERY_LIMIT))]
 
@@ -124,7 +128,7 @@ def _csv_stream(queryset, exclude_pk=None):
     buf.truncate(0)
     written = 0
     for entry in queryset.iterator(chunk_size=1000):
-        # audit.export 在流式响应返回前已落库；按主键跳过刚写的那条，
+        # export 自留痕在流式响应返回前已落库；按主键跳过刚写的那条，
         # 防止「跨页全选」导出把自己混进结果。
         if exclude_pk is not None and getattr(entry, 'pk', None) == exclude_pk:
             continue
@@ -148,14 +152,15 @@ def export_audit_csv(queryset, filename='audit-logs.csv', request=None):
     """流式导出审计查询集：BOM + 本地时区 + 公式注入中和 + 行数上限。
 
     使用 StreamingHttpResponse + iterator 避免一次性把几万行拼进内存。
-    导出属于敏感操作，调用方传入 request 时会记一条 audit.export；
+    导出属于敏感操作，调用方传入 request 时会记一条 (security, 审计, export)；
     刚写入的这条会按主键排除，不会混进本次导出结果。
     """
     audit_entry = None
     if request is not None:
         audit_entry = audit_log(
-            request=request, action='audit.export', module='审计',
-            message=f'导出审计记录，上限 {MAX_EXPORT_ROWS} 行', event_type='security',
+            request=request, action=AuditAction.EXPORT,
+            event_type=AuditEventType.SECURITY, module=AUDIT_MODULE,
+            message=f'导出审计记录，上限 {MAX_EXPORT_ROWS} 行',
         )
     response = StreamingHttpResponse(
         _csv_stream(queryset, exclude_pk=audit_entry.pk if audit_entry is not None else None),
@@ -238,23 +243,31 @@ def audit_log(
     actor_name='',
     remote_addr=None,
     extra=None,
-    event_type=None,
+    event_type=AuditEventType.BUSINESS,
 ):
     """写一条审计记录，成功返回 AuditLog，写库失败只记运行日志并返回 None。
 
     禁止把 password / token / secret / cookie 传进 changes 或 extra：
     sanitize_value 会把敏感键的值替换为 ***。
     不接收 **kwargs：拼错参数名（msg= / ip=）必须显式报错，不能静默丢数据。
+    event_type 只接受 AuditEventType 的三个值；None/空串静默回落，非法值告警后降级。
     """
     if request is None:
         request = get_current_request()
+
+    if event_type is None or event_type == '':
+        event_type = AuditEventType.BUSINESS.value
+    else:
+        candidate = str(event_type)
+        if candidate not in AuditEventType.values:
+            logger.warning('非法审计事件分类 event_type=%r，已降级为 business', event_type)
+            candidate = AuditEventType.BUSINESS.value
+        event_type = candidate
 
     actor_obj, resolved_name = _resolve_actor(request, actor, actor_name)
 
     auto_type, auto_id, auto_repr = object_info(instance)
     extras = sanitize_value(extra) if isinstance(extra, dict) else {}
-    if event_type:
-        extras['event_type'] = event_type
 
     request_id = ''
     if request is not None:
@@ -268,6 +281,7 @@ def audit_log(
                 actor=actor_obj,
                 actor_name=resolved_name,
                 action=str(action)[:50],
+                event_type=event_type,
                 module=str(module)[:100],
                 object_type=str(object_type or auto_type)[:100],
                 object_id=str(object_id or auto_id)[:64],

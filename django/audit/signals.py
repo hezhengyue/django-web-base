@@ -9,6 +9,7 @@ from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 
 from .middleware import get_current_request
+from .models import AUTH_MODULE, AuditAction, AuditEventType
 from .services import audit_log
 
 ALL_EVENTS = ('login', 'logout', 'login_failed', 'lockout')
@@ -30,8 +31,9 @@ def on_user_logged_in(sender, request, user, **kwargs):
     if not _captures('login'):
         return
     audit_log(
-        request=request, action='login', module='安全事件',
-        actor=user, instance=user, message='登录成功', event_type='security',
+        request=request, action=AuditAction.LOGIN,
+        event_type=AuditEventType.SECURITY, module=AUTH_MODULE,
+        actor=user, instance=user, message='登录成功',
     )
 
 
@@ -40,8 +42,9 @@ def on_user_logged_out(sender, request, user, **kwargs):
     if not _captures('logout'):
         return
     audit_log(
-        request=request, action='logout', module='安全事件',
-        actor=user, instance=user, message='退出登录', event_type='security',
+        request=request, action=AuditAction.LOGOUT,
+        event_type=AuditEventType.SECURITY, module=AUTH_MODULE,
+        actor=user, instance=user, message='退出登录',
     )
 
 
@@ -54,9 +57,10 @@ def on_user_login_failed(sender, credentials, request=None, **kwargs):
         # credentials 里含 password，只读 username。
         username = str(credentials.get('username', '') or '')[:150]
     audit_log(
-        request=request, action='login_failed', module='安全事件',
+        request=request, action=AuditAction.LOGIN_FAILED,
+        event_type=AuditEventType.SECURITY, module=AUTH_MODULE,
         object_type='User', object_id='', object_repr=username,
-        message='登录失败', event_type='security', extra={'username': username},
+        message='登录失败', extra={'username': username},
     )
 
 
@@ -72,10 +76,10 @@ def _connect_axes_lockout():
         if not _captures('lockout'):
             return
         audit_log(
-            request=request, action='lockout', module='安全事件',
+            request=request, action=AuditAction.LOCKOUT,
+            event_type=AuditEventType.SECURITY, module=AUTH_MODULE,
             object_type='User', object_repr=str(username or ''),
             remote_addr=str(ip_address or ''), message='账号被锁定',
-            event_type='security',
         )
 
 
@@ -114,7 +118,8 @@ def on_user_password_change(sender, instance, **kwargs):
     if actor is None or not getattr(actor, 'is_authenticated', False):
         actor = instance
     audit_log(
-        request=request, action='password_change', module='安全事件',
-        actor=actor, instance=instance, message='密码被修改', event_type='security',
+        request=request, action=AuditAction.PASSWORD_CHANGE,
+        event_type=AuditEventType.SECURITY, module=AUTH_MODULE,
+        actor=actor, instance=instance, message='密码被修改',
         extra={'admin': bool(request is not None and getattr(request, 'path', '').startswith('/admin/'))},
     )

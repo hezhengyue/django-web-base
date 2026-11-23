@@ -2,6 +2,8 @@
 
 所有进入 changes / extra 的数据都要经过这里，避免密码、Token、Cookie 落库。
 """
+import math
+
 SENSITIVE_KEYWORDS = (
     'password', 'passwd', 'pwd', 'token', 'secret', 'cookie',
     'session', 'csrf', 'authorization', 'api_key', 'apikey', 'access_key',
@@ -35,6 +37,9 @@ def sanitize_value(value, _depth=0):
         }
     if isinstance(value, (list, tuple)):
         return [sanitize_value(v, _depth + 1) for v in list(value)[:MAX_SANITIZE_ITEMS]]
+    # NaN / Infinity 不是合法 JSON 数值，PG JSONB 会拒绝写入；先退化成字符串。
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     if value is None or isinstance(value, (int, float, bool)):
         return value
     if isinstance(value, str):

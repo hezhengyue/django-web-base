@@ -177,14 +177,20 @@ GET /jobs/<id>/logs/?after_id=<int>&limit=500  # staff：增量拉取，上限 2
 
 ### 7.2 统一审计接口（独立 audit app）
 
-审计是独立 Django App `django/audit/`，不放在 `common` 里；业务代码只调 `audit_log()`，不直接写 `AuditLog`：
+审计是独立 Django App `django/audit/`，不放在 `common` 里；业务代码只调 `audit_log()`，不直接写 `AuditLog`。三个维度职责分开：
+
+- `event_type`：强约束事件分类，仅 `business`（业务操作，默认）、`security`（安全事件）、`system`（系统事件）；`AuditEventType` 枚举 + 数据库 CHECK + 复合索引兜底。
+- `module`：归属业务模块名（如 `用户管理`、`认证`、`审计`、`任务中心`），不再用模块名代替事件分类。
+- `action`：标准纯动词，不带模块前缀（`export` / `expire`，不写 `audit.export`）；`AuditAction` 只是推荐常量，业务可自定义扩展动词。
 
 ```python
+from audit.models import AuditAction, AuditEventType
 from audit.services import audit_log
 
 audit_log(
-    request=request,             # 自动取操作人、真实 IP、request_id
-    action='update',             # create / update / delete / login / ...
+    request=request,             # 优先传 request，自动取操作人、真实 IP、request_id
+    action=AuditAction.UPDATE,
+    event_type=AuditEventType.BUSINESS,  # 可省略，默认 business
     module='用户管理',
     instance=user,               # 自动拆出 object_type / object_id / object_repr
     changes={'phone': {'old': '138...', 'new': '139...'}},
@@ -192,15 +198,23 @@ audit_log(
 )
 ```
 
-- 模型 `AuditLog`：UUID 主键、操作人外键（可空）+ `actor_name` 快照、`created_at`、`action`、`module`、对象三元组、`remote_addr`、`request_id`、`changes`/`extra` JSONField；复合索引 `(action, created_at)`、`(module, created_at)`、`(object_type, object_id, created_at)`。
-- 只追加：`AuditLogQuerySet` 拦 `update/bulk_update/bulk_create(update_conflicts)/delete`，`AuditLog.save()` 强制 INSERT、实例 `delete()` 抛 `AuditLogImmutable`；唯一删除通道 `expire_audit_logs()` 走底层删除并写 `audit.expire` 自留痕。
-- 写入兜底：`audit_log()` 在独立 savepoint 中写库，失败只记运行日志并返回 `None`，不会让外层 `transaction.atomic()` 变成 aborted；不接 `**kwargs`，拼错参数名直接报错。
-- 敏感字段统一脱敏：`password/token/secret/cookie/session/csrf/authorization/api_key/private_key/credential/jwt/salt` 等键的值写成 `***`；`sanitize_value` 限制递归深度与条目数，绝不记录凭据明文。
-- 查询与导出：`build_audit_queryset()` 返回未切片 QuerySet（可继续 filter/分页），`query_audit_logs(limit=200)` 为带上限的便捷入口；`export_audit_csv()` 流式导出（BOM + 本地时区 + `=+-@` 公式注入中和 + 50000 行上限），带 `request` 时记一条 `audit.export`。
+推荐动作表（常量定义在 `audit.models.AuditAction`，非封闭校验）：
+
+| event_type | action | 说明 |
+| --- | --- | --- |
+| `business` | `create` / `update` / `delete` / `bulk_delete` | Admin 自动审计与业务增删改 |
+| `security` | `login` / `logout` / `login_failed` / `lockout` / `password_change` / `permission_change` / `export` | 认证安全信号、权限变更、审计导出 |
+| `system` | `expire` | 审计清理自留痕（`module='审计'`） |
+
+- 模型 `AuditLog`：UUID 主键、操作人外键（可空）+ `actor_name` 快照、`created_at`、`event_type`、`action`、`module`、对象三元组、`remote_addr`、`request_id`、`changes`/`extra` JSONField；复合索引 `(event_type, created_at)`、`(action, created_at)`、`(module, created_at)`、`(object_type, object_id, created_at)`，CHECK 约束 `audit_event_type_valid`。
+- 只追加：`AuditLogQuerySet` 拦 `update/bulk_update/bulk_create(update_conflicts)/delete`，`AuditLog.save()` 强制 INSERT、实例 `delete()` 抛 `AuditLogImmutable`；唯一删除通道 `expire_audit_logs()` 走底层删除并写 `(system, 审计, expire)` 自留痕，`expirable(before)` 只豁免这一三元组，业务自己的 `expire` 记录照常清理。
+- 写入兜底：`audit_log()` 在独立 savepoint 中写库，失败只记运行日志并返回 `None`，不会让外层 `transaction.atomic()` 变成 aborted；不接 `**kwargs`，拼错参数名直接报错；`event_type` 传 `None`/空串静默取默认值，非法值告警后降级为 `business`，且不再往 `extra` 里重复写一份。
+- 敏感字段统一脱敏：`password/token/secret/cookie/session/csrf/authorization/api_key/private_key/credential/jwt/salt` 等键的值写成 `***`；`sanitize_value` 限制递归深度与条目数，`NaN`/`Infinity` 转字符串避免 JSONB 拒绝写入，绝不记录凭据明文。
+- 查询与导出：`build_audit_queryset()` 返回未切片 QuerySet（可继续 filter/分页），`query_audit_logs(limit=200)` 为带上限的便捷入口，两者都支持 `event_type` 过滤；`export_audit_csv()` 流式导出（BOM + 本地时区 + `=+-@` 公式注入中和 + 50000 行上限 + `事件分类` 列），带 `request` 时记一条 `(security, 审计, export)` 自留痕并排除自身。
 - `AuditContextMiddleware` 生成/透传 `X-Request-ID`（清洗后写入响应头），用 `ContextVar` 提供请求上下文；**仅支持 WSGI**（Waitress），ASGI 需改写为 `@sync_and_async_middleware`。
-- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；多对多在 `save_related()` 前后对比 pk 集合记录真实增删；`password_change` 由 `audit/signals.py` 的 `pre_save` 监听密码哈希变化（覆盖管理员改他人、本人自助改、代码 `set_password` 三条路径），`permission_change` 作为安全事件留痕。`core.UserAdmin` 已接入。
-- 审计后台 `AuditLogAdmin` 只读，提供时间/操作人/IP/动作/模块筛选、分页与 CSV 导出 action，禁止新增/修改/删除历史。
-- 登录、退出、登录失败、Axes 账号锁定由 `audit/signals.py` 自动记录（可用 `AUDIT_CAPTURE_EVENTS` 按事件关闭避免双写）；清理任务 `audit.tasks.clean_old_audit_logs` 默认不进 Beat，按 `AUDIT_RETENTION_DAYS` 显式触发，另有 `python manage.py audit_purge --days N --dry-run`。
+- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；修改时按标量权限字段拆成 `update/business` 与 `permission_change/security`（权限新旧值完整留在 `changes`），M2M 权限组与普通关联分别记 security/business；`password_change` 由 `audit/signals.py` 的 `pre_save` 监听密码哈希变化（覆盖管理员改他人、本人自助改、代码 `set_password` 三条路径）。`core.UserAdmin` 已设 `audit_module = '用户管理'`。
+- 审计后台 `AuditLogAdmin` 只读，`event_type` 同时出现在 `list_display` 与 `list_filter`，提供分页与 CSV 导出 action，禁止新增/修改/删除历史。
+- 登录、退出、登录失败、Axes 账号锁定由 `audit/signals.py` 自动记为 `(security, 认证, 标准动作)`（可用 `AUDIT_CAPTURE_EVENTS` 按事件关闭避免双写）；清理任务 `audit.tasks.clean_old_audit_logs` 默认不进 Beat，按 `AUDIT_RETENTION_DAYS` 显式触发，另有 `python manage.py audit_purge --days N --dry-run`。
 
 验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
 
