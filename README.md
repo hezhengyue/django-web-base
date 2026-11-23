@@ -139,7 +139,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 - 生产环境拦截空/`django-insecure` 的 SECRET_KEY、`ALLOWED_HOSTS=*`、默认弱口令 `Postgres1234`/`Redis1234`。
 - `job_detail` 加 `staff_member_required`；任务详情只在未结束状态轮询，避免 `location.reload()` 死循环。
-- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头，裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 第一个合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。
+- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头，裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 最右侧合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。
 - Axes 锁定响应由 `common.utils.axes.axes_lockout_response` 同时支持 admin HTML 与 `/api/` / JSON 请求的 403 JSON；`django/` 内禁止 `csrf_exempt` 与 `_dont_enforce_csrf_checks`（契约门禁）。
 - `django/` 内禁止业务裸 SQL（AST 判定，仅内置豁免健康检查 `SELECT 1` 与 WAL `PRAGMA`）；特权/守护脚本放 `django/` 之外并在 `.contract.json` 的 `external_boundaries` 登记。
 - UserResource 在 `before_import` 剔除全空行（django-import-export 4.4.6 没有 `SkipRow`），带隐藏空行的 Excel 不会再整批导入失败。
