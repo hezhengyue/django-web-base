@@ -52,6 +52,9 @@ Docker 模式:
   standalone:check     执行 Django system check
   wheel:download       下载裸机依赖 wheel 到 wheelhouse/（供离线机器安装）
 
+接入契约（见 CONTRACT.md）:
+  contract:check [路径]   检查项目是否合契约（--json / --strict，FAIL 退出码 1）
+
 Django 常用:
   migrate / makemigrations / shell / superuser
 

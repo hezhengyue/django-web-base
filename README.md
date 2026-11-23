@@ -11,6 +11,8 @@
 
 两种模式共用：Django Auth、SimpleUI、django-axes 防爆破、django-auditlog 审计、django-import-export Excel、任务中心。
 
+派生项目按 [CONTRACT.md](CONTRACT.md) 的分层契约对齐，并用 `./start.sh contract:check` 自检；本模板自身登记为第 2 层标杆。
+
 ---
 
 ## 1. Docker 模式（默认）
@@ -138,3 +140,16 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 - Excel 导入新用户密码留空（或只敲空格）时自动设为不可用密码，只能由管理员重置。
 - HTML 邮件对 `username`/`password` 做 `html.escape()`；测试不再硬编码个人邮箱。
 - `/health/` 同时检查数据库连通性，失败返回 503。
+
+## 7. 接入契约（给派生项目）
+
+[CONTRACT.md](CONTRACT.md) 定义三层契约：**第 1 层强制统一**（Auth / Axes / WSGI 入口 / 安全中间件 / 契约登记，FAIL 即退出码 1），**第 2 层红利**（ORM / auditlog / admin / 双模式 / 测试，软报告），**第 3 层例外**（承载模式，只标注不重构，裸 SQL 需登记）。判定规则：新项目从第 2 层起步，成熟业务核心走第 3 层，第 1 层零例外。
+
+```bash
+./start.sh contract:check                  # 检查当前项目
+./start.sh contract:check /path/to/proj    # 检查指定项目
+./start.sh contract:check --json           # 机器可读
+./start.sh contract:check --strict         # WARN 也算失败
+```
+
+检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `raw_sql_allowlist`；本模板已登记为 `v1 / tier 2 / reference`，健康检查的 `SELECT 1` 是唯一登记的裸 SQL 例外。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。

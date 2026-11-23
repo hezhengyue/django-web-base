@@ -1,3 +1,7 @@
+import contextlib
+import importlib.util
+import io
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +14,7 @@ from unittest.mock import Mock, patch
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.http import Http404
-from django.test import RequestFactory, TestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
 from common.email.password import generate_secure_password, send_temp_password_email
 from config.urls import health_check, media_download
@@ -169,3 +173,182 @@ class MediaDownloadTest(TestCase):
         with override_settings(MEDIA_ROOT=self.media_root):
             with self.assertRaises(Http404):
                 media_download(request, '../outside.txt')
+
+
+class ContractCheckTest(SimpleTestCase):
+    """接入契约检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
+
+    SETTINGS = """\
+SECRET_KEY = env('SECRET_KEY', default='')
+LOGIN_URL = '/admin/login/'
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'axes',
+    'auditlog',
+]
+MIDDLEWARE = [
+    'django.middleware.security.SecurityMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'auditlog.middleware.AuditlogMiddleware',
+    'axes.middleware.AxesMiddleware',
+]
+AUTHENTICATION_BACKENDS = [
+    'axes.backends.AxesStandaloneBackend',
+    'django.contrib.auth.backends.ModelBackend',
+]
+STANDALONE = True
+"""
+
+    WSGI = """\
+import os
+from django.core.wsgi import get_wsgi_application
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
+application = get_wsgi_application()
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        path = (
+            Path(__file__).resolve().parent.parent.parent
+            / 'scripts' / 'contract_check.py'
+        )
+        spec = importlib.util.spec_from_file_location('contract_check_under_test', path)
+        cls.checker = importlib.util.module_from_spec(spec)
+        # dataclass 在 3.13 会按 __module__ 回查 sys.modules，必须先注册
+        sys.modules[spec.name] = cls.checker
+        spec.loader.exec_module(cls.checker)
+
+    @property
+    def repo_root(self):
+        return Path(__file__).resolve().parent.parent.parent
+
+    def make_project(self, settings_text=None, tier=2, notes='', allowlist=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'django' / 'config').mkdir(parents=True)
+        (root / 'django' / 'core').mkdir(parents=True)
+        (root / 'django' / 'config' / 'settings.py').write_text(
+            settings_text if settings_text is not None else self.SETTINGS,
+            encoding='utf-8',
+        )
+        (root / 'django' / 'config' / 'wsgi.py').write_text(self.WSGI, encoding='utf-8')
+        marker = {
+            'contract': 'v1', 'tier': tier, 'project': 'fixture',
+            'role': 'test', 'notes': notes,
+            'raw_sql_allowlist': allowlist or [],
+        }
+        (root / '.contract.json').write_text(json.dumps(marker), encoding='utf-8')
+        return root
+
+    def write_marker(self, root, **updates):
+        marker = json.loads((root / '.contract.json').read_text(encoding='utf-8'))
+        marker.update(updates)
+        (root / '.contract.json').write_text(
+            json.dumps(marker), encoding='utf-8'
+        )
+
+    def codes_at(self, report, level):
+        return {f.code for f in report.of(level)}
+
+    def test_reference_project_is_fully_compliant(self):
+        report = self.checker.check_project(self.repo_root)
+        self.assertEqual(report.status, 'COMPLIANT', self.checker.render_text(report))
+        self.assertEqual(report.fails, [])
+        self.assertEqual(report.warns, [])
+
+    def test_tier1_stays_hard_in_tier3_project(self):
+        root = self.make_project(
+            settings_text=self.SETTINGS.replace("    'axes',\n", ''),
+            tier=3,
+            notes='承载模式：业务数据由自建库管理',
+        )
+        report = self.checker.check_project(root)
+        self.assertIn('axes_app', self.codes_at(report, 'FAIL'))
+        self.assertNotIn('tier3_notes', self.codes_at(report, 'WARN'))
+
+    def test_secret_key_literal_is_rejected(self):
+        root = self.make_project(
+            settings_text=self.SETTINGS.replace(
+                "SECRET_KEY = env('SECRET_KEY', default='')",
+                "SECRET_KEY = 'django-insecure-fixed'",
+            )
+        )
+        report = self.checker.check_project(root)
+        self.assertIn('secret_key_literal', self.codes_at(report, 'FAIL'))
+
+    def test_contract_version_mismatch_is_rejected(self):
+        root = self.make_project()
+        self.write_marker(root, contract='v0')
+        report = self.checker.check_project(root)
+        self.assertIn('contract_marker', self.codes_at(report, 'FAIL'))
+
+    def test_raw_sql_allowlist_suppresses_warning(self):
+        root = self.make_project()
+        (root / 'django' / 'core' / 'adapter.py').write_text(
+            "import sqlite3\nsqlite3.connect('legacy.db')\n", encoding='utf-8'
+        )
+        self.assertIn(
+            'raw_sql_scope',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+        self.write_marker(root, raw_sql_allowlist=['django/core/adapter.py'])
+        self.assertNotIn(
+            'raw_sql_scope',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+
+    def test_pragma_connection_setup_is_not_raw_sql(self):
+        root = self.make_project()
+        target = root / 'django' / 'common'
+        target.mkdir()
+        (target / 'apps.py').write_text(
+            "with connection.cursor() as cursor:\n"
+            "    cursor.execute('PRAGMA journal_mode=WAL')\n"
+            "    cursor.execute('PRAGMA busy_timeout=20000')\n",
+            encoding='utf-8',
+        )
+        self.assertNotIn(
+            'raw_sql_scope',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+
+    def test_virtualenv_is_not_scanned(self):
+        root = self.make_project()
+        venv = root / 'django' / '.venv-check' / 'Lib' / 'site-packages' / 'django'
+        venv.mkdir(parents=True)
+        (venv / 'base.py').write_text(
+            "import sqlite3\nsqlite3.connect('third-party.db')\n", encoding='utf-8'
+        )
+        self.assertEqual(self.checker.check_project(root).warns, [])
+
+    def test_tier3_requires_notes(self):
+        root = self.make_project(tier=3)
+        self.assertIn(
+            'tier3_notes',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+        self.write_marker(root, notes='业务数据由自建库管理，审计走双轨')
+        self.assertNotIn(
+            'tier3_notes',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+
+    def test_json_report_shape(self):
+        report = self.checker.check_project(self.make_project())
+        data = self.checker.build_json(report)
+        self.assertEqual(data['contract'], 'v1')
+        self.assertEqual(data['summary']['FAIL'], 0)
+        self.assertIsInstance(data['findings'], list)
+
+    def test_strict_mode_fails_on_warning(self):
+        root = self.make_project()
+        (root / 'django' / 'core' / 'legacy.py').write_text(
+            "import pymysql\npymysql.connect(host='db')\n", encoding='utf-8'
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.checker.main([str(root)]), 0)
+            self.assertEqual(self.checker.main([str(root), '--strict']), 1)
