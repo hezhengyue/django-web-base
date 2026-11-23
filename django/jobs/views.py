@@ -4,7 +4,7 @@ from django.contrib.admin.views.decorators import staff_member_required
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 
-from jobs.models import Job, JobLog
+from jobs.models import Job
 
 
 def _iso(value):

@@ -6,7 +6,8 @@ Docker 模式：Nginx 覆盖 X-Forwarded-For 为单个 $remote_addr，客户端�
              （TRUST_LOCAL_PROXY=True），仅当请求确实来自 127.0.0.1/::1 时
              才从 X-Forwarded-For 取最右侧第一个合法 IP——反代用
              $proxy_add_x_forwarded_for 时会把真实客户端 IP 追加在最右，
-             取最左会被客户端伪造的值绕过 Axes / 白名单。其余情况一律剥离代理头。
+             取最左会被客户端伪造的值绕过 Axes / 白名单。其余情况一律剥离代理头，
+             包括 X-Forwarded-Proto（防止直连端口伪造 https 标记）。
 """
 
 import ipaddress
@@ -20,6 +21,9 @@ PROXY_HEADERS = (
     'HTTP_X_REAL_IP',
     'HTTP_X_FORWARDED_PORT',
 )
+# X-Forwarded-Proto 单独处理：回环本机反代需要保留它给 SECURE_PROXY_SSL_HEADER，
+# 其余来源必须剥离，否则直连端口伪造的 https 标记会骗过 is_secure()。
+FORWARDED_PROTO_HEADER = 'HTTP_X_FORWARDED_PROTO'
 
 
 def _last_forwarded_for(value):
@@ -52,7 +56,11 @@ class RealIPMiddleware(MiddlewareMixin):
             # 公网客户端即使伪造 X-Forwarded-For 也走不到这个分支。
             if trust_local and remote_addr in ('127.0.0.1', '::1'):
                 ip = _last_forwarded_for(request.META.get('HTTP_X_FORWARDED_FOR'))
-            # 无论是否采信，都清空全部代理头，避免下游插件绕过 REMOTE_ADDR。
+            else:
+                # 非本机反代直连：X-Forwarded-Proto 同样不可信，必须剥离，
+                # 否则伪造的 https 会骗过 request.is_secure() 与 Secure cookie 判定。
+                request.META.pop(FORWARDED_PROTO_HEADER, None)
+            # 无论是否采信，都清空 IP 类代理头，避免下游插件绕过 REMOTE_ADDR。
             for header in PROXY_HEADERS:
                 request.META.pop(header, None)
         else:

@@ -475,6 +475,15 @@ class User(AbstractUser):
             'external_boundaries',
             self.codes_at(self.checker.check_project(root), 'WARN'),
         )
+        # POSIX 绝对路径在 Windows 上 is_absolute() 为 False，仍需拦截
+        self.write_marker(root, external_boundaries=[{
+            'path': '/etc/passwd', 'privilege': 'root',
+            'reason': 'sudo 特权', 'interface': 'stdin',
+        }])
+        self.assertIn(
+            'external_boundaries',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
 
     def test_virtualenv_is_not_scanned(self):
         root = self.make_project()
@@ -590,8 +599,21 @@ class RealIPMiddlewareTest(SimpleTestCase):
 
         with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
             request = self._request('198.51.100.9', '203.0.113.7')
+            request.META['HTTP_X_FORWARDED_PROTO'] = 'https'
             RealIPMiddleware(lambda r: None).process_request(request)
             self.assertEqual(request.META['REMOTE_ADDR'], '198.51.100.9')
+            # 非回环直连时伪造的 https 标记必须剥离
+            self.assertNotIn('HTTP_X_FORWARDED_PROTO', request.META)
+
+    def test_local_proxy_proto_header_is_kept(self):
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
+            request = self._request('127.0.0.1', '203.0.113.7')
+            request.META['HTTP_X_FORWARDED_PROTO'] = 'https'
+            RealIPMiddleware(lambda r: None).process_request(request)
+            # 回环本机反代的 proto 头要留给 SECURE_PROXY_SSL_HEADER
+            self.assertEqual(request.META['HTTP_X_FORWARDED_PROTO'], 'https')
 
     def test_no_proxy_setting_strips_headers(self):
         from common.middleware.real_ip import RealIPMiddleware

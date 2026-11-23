@@ -110,7 +110,7 @@ SESSION_COOKIE_SECURE = USE_HTTPS
 # Django 默认 X_FRAME_OPTIONS=DENY，裸机没有 Nginx 时 SimpleUI 的菜单 iframe 会被拦截。
 # 默认 SAMEORIGIN 兼顾安全与后台可用；个别业务页需要更严策略时在视图/中间件单独覆盖。
 X_FRAME_OPTIONS = env('X_FRAME_OPTIONS', default='SAMEORIGIN')
-# 派生项目若已有前端传 X-CSRF-Token，改这里即可零改代码对齐（用 HEADER_ 前缀）。
+# 派生项目若已有前端传 X-CSRF-Token，改这里即可零改代码对齐（用 HTTP_ 前缀）。
 CSRF_HEADER_NAME = env('CSRF_HEADER_NAME', default='HTTP_X_CSRFTOKEN')
 # Docker(Nginx) 或裸机 + 本机反代时信任 X-Forwarded-Proto；
 # 裸机直连不信任任何代理头，避免伪造 https 标记与 IP。
@@ -219,7 +219,7 @@ if STANDALONE:
         }
     }
 else:
-    POSTGRES_HOST = 'db' if IN_DOCKER else 'localhost'
+    POSTGRES_HOST = env('POSTGRES_HOST', default='db' if IN_DOCKER else 'localhost')
     POSTGRES_PORT = env.int('POSTGRES_PORT', default=5432)
     POSTGRES_USER = env('POSTGRES_USER', default='postgres')
     POSTGRES_PASSWORD = env('POSTGRES_PASSWORD', default='Postgres1234')
@@ -260,7 +260,7 @@ if STANDALONE:
     CELERY_TASK_ALWAYS_EAGER = True
     CELERY_TASK_EAGER_PROPAGATES = False
 else:
-    REDIS_HOST = 'redis' if IN_DOCKER else 'localhost'
+    REDIS_HOST = env('REDIS_HOST', default='redis' if IN_DOCKER else 'localhost')
     REDIS_PORT = env.int('REDIS_PORT', default=6379)
     REDIS_PASSWORD = env('REDIS_PASSWORD', default='Redis1234')
     REDIS_DB = 0

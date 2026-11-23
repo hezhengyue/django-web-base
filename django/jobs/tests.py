@@ -161,3 +161,24 @@ class JobAdminReadOnlyTest(TestCase):
             self.assertFalse(admin.has_add_permission(None))
             self.assertFalse(admin.has_change_permission(None))
             self.assertFalse(admin.has_delete_permission(None))
+
+
+class HandlerRegistryTest(TestCase):
+    """派生项目通过 register_handler 扩展，无需改母版 registry.py。"""
+
+    def test_register_handler_adds_and_overwrites(self):
+        from jobs.handlers.registry import JOB_HANDLERS, register_handler
+
+        class DummyHandler:
+            pass
+
+        key = 'test_dummy_handler'
+        self.addCleanup(JOB_HANDLERS.pop, key, None)
+        register_handler(key, DummyHandler)
+        self.assertIs(JOB_HANDLERS[key], DummyHandler)
+
+        class AnotherHandler:
+            pass
+
+        register_handler(key, AnotherHandler)
+        self.assertIs(JOB_HANDLERS[key], AnotherHandler)

@@ -121,7 +121,9 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 | `STANDALONE_CACHE` | `locmem` | 裸机缓存：`locmem` / `file` |
 | `RUNTIME_DIR` | 空 | 运行时目录统一可写区；设置后 `*DIR` 未指定的目录自动落到其下 |
 | `DATA_DIR` | `django/data` | SQLite 与文件缓存目录；单项优先级高于 `RUNTIME_DIR` |
-| `STANDALONE_HOST/PORT/THREADS` | `0.0.0.0/8800/8` | Waitress 监听参数 |
+| `STANDALONE_HOST/PORT/THREADS` | `0.0.0.0/8800/8` | Waitress 监听参数；前置本机反代时建议把 HOST 设 `127.0.0.1`，避免外部直连伪造代理头 |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | `db` / `5432` | Docker 模式数据库地址；用外部独立库/云 RDS 时改这里，不用改 settings.py |
+| `REDIS_HOST` / `REDIS_PORT` | `redis` / `6379` | Docker 模式缓存/队列地址；外部 Redis 实例同理 |
 | `LOG_DIR/STATIC_ROOT/MEDIA_ROOT/CACHE_DIR` | `django/{logs,staticfiles,media,data/cache}` | compose 与裸机共用 |
 | `AXES_FAILURE_LIMIT` / `AXES_COOLOFF_MINUTES` | `5` / `60` | 登录失败锁定阈值与冷却分钟数 |
 | `WHEEL_DIR` | `wheelhouse` | `wheel:download` 输出目录，也是离线安装来源 |
@@ -139,7 +141,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 - 生产环境拦截空/`django-insecure` 的 SECRET_KEY、`ALLOWED_HOSTS=*`、默认弱口令 `Postgres1234`/`Redis1234`。
 - `job_detail` 加 `staff_member_required`；任务详情只在未结束状态轮询，避免 `location.reload()` 死循环。
-- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头，裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 最右侧合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。
+- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头（含 `X-Forwarded-Proto`），裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 最右侧合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。本机反代时建议 `STANDALONE_HOST=127.0.0.1`，避免外部直连端口伪造 https 标记。
 - Axes 锁定响应由 `common.utils.axes.axes_lockout_response` 同时支持 admin HTML 与 `/api/` / JSON 请求的 403 JSON；`django/` 内禁止 `csrf_exempt` 与 `_dont_enforce_csrf_checks`（契约门禁）。
 - `django/` 内禁止业务裸 SQL（AST 判定，仅内置豁免健康检查 `SELECT 1` 与 WAL `PRAGMA`）；特权/守护脚本放 `django/` 之外并在 `.contract.json` 的 `external_boundaries` 登记。
 - UserResource 在 `before_import` 剔除全空行（django-import-export 4.4.6 没有 `SkipRow`），带隐藏空行的 Excel 不会再整批导入失败。
@@ -171,6 +173,8 @@ GET /jobs/<id>/logs/?after_id=<int>&limit=500  # staff：增量拉取，上限 2
 ```
 
 派发用 `transaction.on_commit` 包裹，避免 Worker 在 `create()` 提交前读不到 Job；裸机线程显式 `close_old_connections()` 且异常只记日志，不向线程顶层裸抛；单测可用 `JOBS_SYNC_IN_TESTS=true` 让 `dispatch` 同步执行。
+
+派生项目要加自己的任务处理器，在自己的 `AppConfig.ready()` 里调 `from jobs.handlers.registry import register_handler; register_handler('my_type', MyHandler)` 即可，不用改母版的 `registry.py`。
 
 验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
 
