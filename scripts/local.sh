@@ -136,34 +136,7 @@ download_standalone_wheels() {
         platform_args=(--only-binary=:all:)
     fi
 
-    # 1) 逐条下载。django-simpleui 这类只发 sdist 的包先在本机构建成 wheel，
-    #    否则 --only-binary 会直接报 "No matching distribution"。
-    local spec sdist_dir sdist
-    while IFS= read -r spec || [[ -n "$spec" ]]; do
-        spec="${spec%%#*}"
-        spec="$(printf '%s' "$spec" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        [[ -z "$spec" ]] && continue
-
-        if "$py" -m pip download -q -d "$wheels" "${platform_args[@]}" "$spec" 2>/dev/null; then
-            continue
-        fi
-
-        log_warn "没有可用 wheel，尝试从 sdist 构建：$spec"
-        sdist_dir="$wheels/.sdist"
-        rm -rf "$sdist_dir"
-        mkdir -p "$sdist_dir"
-        "$py" -m pip download -q --no-deps --no-binary=:all: -d "$sdist_dir" "$spec"
-        sdist="$(find "$sdist_dir" -maxdepth 1 -type f | head -n 1)"
-        if [[ -z "$sdist" ]]; then
-            log_error "sdist 下载失败：$spec"
-            exit 1
-        fi
-        "$py" -m pip wheel -q --no-deps -w "$wheels" "$sdist"
-        rm -rf "$sdist_dir"
-        log_success "已构建 wheel：$spec"
-    done < "$req"
-
-    # 2) 全量再解析一次，补齐依赖闭包（本地已构建的 wheel 通过 --find-links 命中）
+    # 依赖均提供 wheel，直接一次性下载并解析依赖闭包。
     "$py" -m pip download -q -d "$wheels" "${platform_args[@]}" \
         --find-links "$wheels" -r "$req"
 

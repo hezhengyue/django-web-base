@@ -7,7 +7,7 @@
   STANDALONE=True   裸机便携模式：
       便携 Python 3.12 + SQLite(WAL) + WhiteNoise + Waitress，零外部服务
 
-两种模式共用同一份代码、同一套 Admin/SimpleUI/Axes/Auditlog/Import-Export。
+两种模式共用同一份代码、同一套原生 Django Admin / Axes / 独立 audit app 统一审计。
 """
 
 import os
@@ -107,9 +107,9 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 CSRF_COOKIE_SECURE = USE_HTTPS
 SESSION_COOKIE_SECURE = USE_HTTPS
-# Django 默认 X_FRAME_OPTIONS=DENY，裸机没有 Nginx 时 SimpleUI 的菜单 iframe 会被拦截。
-# 默认 SAMEORIGIN 兼顾安全与后台可用；个别业务页需要更严策略时在视图/中间件单独覆盖。
-X_FRAME_OPTIONS = env('X_FRAME_OPTIONS', default='SAMEORIGIN')
+# 原生 Django Admin 不使用 iframe，恢复 Django 默认的严格策略。
+# 派生项目确有内嵌页面时再用环境变量覆盖为 SAMEORIGIN。
+X_FRAME_OPTIONS = env('X_FRAME_OPTIONS', default='DENY')
 # 派生项目若已有前端传 X-CSRF-Token，改这里即可零改代码对齐（用 HTTP_ 前缀）。
 CSRF_HEADER_NAME = env('CSRF_HEADER_NAME', default='HTTP_X_CSRFTOKEN')
 # Docker(Nginx) 或裸机 + 本机反代时信任 X-Forwarded-Proto；
@@ -138,7 +138,6 @@ LOGOUT_REDIRECT_URL = '/admin/login/'
 
 # ===================== 📦 应用与中间件 =====================
 INSTALLED_APPS = [
-    'simpleui',                 # 必须放在 django.contrib.admin 之前
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -148,9 +147,8 @@ INSTALLED_APPS = [
     'core',
     'common.apps.CommonConfig',
     'jobs',
+    'audit.apps.AuditConfig',
     'axes',
-    'import_export',
-    'auditlog',
 ]
 
 # django_celery_beat 只在 Docker 全家桶模式注册；裸机模式不暴露定时任务菜单
@@ -161,15 +159,16 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     # WhiteNoise 替代 Nginx 托管 /static/，DEBUG=False 也不丢样式
     'whitenoise.middleware.WhiteNoiseMiddleware',
-    # 必须在 AxesMiddleware / AuditlogMiddleware 之前修正 REMOTE_ADDR
+    # 必须在 AxesMiddleware / AuditContextMiddleware 之前修正 REMOTE_ADDR
     'common.middleware.real_ip.RealIPMiddleware',
+    # 请求级审计上下文（request_id / request 对象），ContextVar 实现，兼容线程与 async
+    'audit.middleware.AuditContextMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    'auditlog.middleware.AuditlogMiddleware',
     # Axes 官方文档要求放最后：它只在响应阶段改写锁定响应
     'axes.middleware.AxesMiddleware',
 ]
@@ -316,13 +315,23 @@ AXES_CACHE = 'default'
 AXES_IPWARE_PROXY_COUNT = IPWARE_PROXY_COUNT
 # 锁定响应同时兼容 admin 表单登录与前端 JSON API（见 common/utils/axes.py）
 AXES_LOCKOUT_CALLABLE = 'common.utils.axes.axes_lockout_response'
-IMPORT_EXPORT_USE_TRANSACTIONS = True
-IMPORT_EXPORT_SKIP_ADMIN_CONFIRM = False
+
+# ===================== 📝 审计 =====================
+AUDIT_RETENTION_DAYS = env.int('AUDIT_RETENTION_DAYS', default=180)
+# 无 request、未登录时的操作人快照名（系统任务/后台线程写审计用）。
+# 默认留空，不在日志页制造 anonymous 伪操作人；需要时由派生项目显式配置，
+# 例如 AUDIT_FALLBACK_ACTOR='admin'。
+AUDIT_FALLBACK_ACTOR = env('AUDIT_FALLBACK_ACTOR', default='')
+# 认证信号自动捕获的事件集合；默认全部开启。
+# 支持逗号分隔字符串（可走 .env）或 tuple/list：
+#   AUDIT_CAPTURE_EVENTS='logout,login_failed,lockout'   （.env）
+#   AUDIT_CAPTURE_EVENTS=('logout', 'login_failed', 'lockout')  （settings.py）
+# 业务侧自己写同类事件时，去掉对应项避免双写。
+AUDIT_CAPTURE_EVENTS = env('AUDIT_CAPTURE_EVENTS', default='login,logout,login_failed,lockout')
 
 
 # ===================== 📁 静态 / 媒体 / 上传 =====================
-# 允许 compose 通过环境变量统一覆盖路径；SimpleUI 用默认 StaticFilesStorage，
-# 不用 ManifestStaticFilesStorage，避免离线包个别 .map 文件缺失报错。
+# 允许 compose 通过环境变量统一覆盖路径；原生 Admin 用默认 StaticFilesStorage。
 STATIC_ROOT = _runtime_dir('STATIC_ROOT', 'staticfiles')
 MEDIA_ROOT = _runtime_dir('MEDIA_ROOT', 'media')
 # 项目自带的公共静态资源（例如 Logo）放这里，collectstatic 后由
@@ -466,46 +475,6 @@ else:
     EMAIL_USE_SSL = False
     EMAIL_USE_TLS = False
     DEFAULT_FROM_EMAIL = f'noreply@{ALLOWED_HOSTS[0] if ALLOWED_HOSTS else "localhost"}'
-
-
-# ===================== 🎨 SimpleUI 后台美化 =====================
-SIMPLEUI_HOME_INFO = False
-SIMPLEUI_ANALYSIS = False
-SIMPLEUI_STATIC_OFFLINE = True
-
-# Logo 首选 static/img/logo.png（两种模式都能显示）；
-# 仅 Docker 模式兼容旧习惯的 media/logo.png（由 Nginx 托管 /media/）。
-# 裸机 DEBUG=False 时没有 Nginx，绝不能把 SIMPLEUI_LOGO 指向 /media/。
-if (BASE_DIR / 'static' / 'img' / 'logo.png').exists():
-    SIMPLEUI_LOGO = '/static/img/logo.png'
-elif not STANDALONE and (MEDIA_ROOT / 'logo.png').exists():
-    SIMPLEUI_LOGO = '/media/logo.png'
-
-SIMPLEUI_ICON = {
-    '用户管理': 'far fa-bars',
-    '人员档案': 'far fa-person',
-    '任务中心': 'far fa-bars',
-    '安全监控': 'fas fa-shield-alt',
-    '锁定记录': 'fas fa-lock',
-    '登录流水': 'fas fa-list-alt',
-    '操作审计': 'fas fa-history',
-    '操作日志': 'fas fa-file-signature',
-}
-
-_menu_display = [
-    '用户管理',       # core
-    '任务中心',       # jobs
-    '安全监控',       # Axes
-    '操作审计',       # Audit log
-]
-if not STANDALONE:
-    _menu_display.append('定时任务')  # django_celery_beat
-
-SIMPLEUI_CONFIG = {
-    'system_keep': False,
-    'menu_display': _menu_display,
-    'dynamic': True,
-}
 
 
 # ===================== 🛡️ 生产环境启动拦截 =====================

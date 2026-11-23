@@ -1,6 +1,6 @@
 # django-web-base —— Django 双模式统一底座
 
-当前版本：**v2.0.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口。
+当前版本：**v2.1.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计。
 
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
@@ -9,7 +9,7 @@
 | Docker 全家桶 | `False` | Nginx + PostgreSQL + Redis + Celery/Beat + Gunicorn | 常规业务系统、多表后台 |
 | 裸机便携 | `True` | 便携 Python 3.12 + SQLite(WAL) + WhiteNoise + Waitress | 单机/离线工具、无 Docker 环境 |
 
-两种模式共用：Django Auth、SimpleUI、django-axes 防爆破、django-auditlog 审计、django-import-export Excel、任务中心。
+两种模式共用：Django Auth、原生 Django Admin、django-axes 防爆破、独立 `audit` app 统一审计、任务中心。不引入第三方 Admin UI / 导入导出 / 审计插件。
 
 派生项目按 [CONTRACT.md](CONTRACT.md) 的分层契约对齐，并用 `./start.sh contract:check` 自检；本模板自身登记为第 2 层标杆。
 
@@ -85,15 +85,15 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 可用变量覆盖：`WHEEL_DIR`（默认 `wheelhouse`）、`WHEEL_PLATFORM`、`WHEEL_PYTHON`、`WHEEL_ABI`、`WHEEL_IMPL`。
 
 - `wheel:download` 属于构建机操作，优先使用宿主机 `python3`/`python`，Windows 上也能直接跑，不会去执行目标机的 `runtime/python`。
-- `django-simpleui` 只发布 sdist，脚本会自动下载并构建成 `py3-none-any` wheel；`wheelhouse` 的平台和 Python 版本必须与目标机一致。
+- 所有依赖均提供 wheel，脚本一次性下载并解析依赖闭包；`wheelhouse` 的平台和 Python 版本必须与目标机一致。
 
 - 依赖见 `django/requirements-standalone.txt`：无 psycopg、无 django-redis，不装 PostgreSQL/Redis/Nginx。
 - Celery 库保留以支持代码里的 `@shared_task`，但 broker 走 `memory://` 且任务同步执行，不需要 Redis。
 - SQLite 开启 WAL + `busy_timeout=20000` + `transaction_mode=IMMEDIATE`；数据文件在 `django/data/db.sqlite3`。
-- 静态文件由 WhiteNoise 托管（`collectstatic` 一次即可），SimpleUI 离线样式正常。
+- 静态文件由 WhiteNoise 托管（`collectstatic` 一次即可），原生 Django Admin 样式正常。
 - 自定义 Logo 放 `django/static/img/logo.png`：`/static/img/logo.png` 在 Docker(Nginx) 与裸机(WhiteNoise) 下都能显示。
 - **上传文件下载**：`/media/<path>` 统一走 Django 鉴权视图（要求 staff），匿名/非 staff 跳 admin 登录。Docker 下 Nginx 也把 `/media/` 反代给 Django，不再裸奔；Django 的 `safe_join` 会拦截 `../` 穿越。
-- 没有反向代理时，**只读取 `REMOTE_ADDR`**，同时剥离 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Port`，防止 auditlog 记假 IP。
+- 没有反向代理时，**只读取 `REMOTE_ADDR`**，同时剥离 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Port`，防止审计记录假 IP。
 - 裸机 Waitress 本身不提供 TLS。公网部署请在前面放反代/负载均衡终止 SSL，并设置 `STANDALONE_USE_HTTPS=true`；不要直接把 Waitress 暴露到公网 HTTP。
 
 ## 3. 开发模式（Docker 基础设施 + 本地 `.venv`）
@@ -112,7 +112,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 | `USE_HTTPS` | `not DEBUG` | 与 DEBUG 解耦；控制 Cookie Secure 与 CSRF origin。裸机命令默认按 HTTP 处理 |
 | `STANDALONE_USE_HTTPS` | `false` | 裸机前置 TLS 终止时设为 `true`，否则 `standalone:*` 会忽略 `USE_HTTPS=true` |
 | `TRUST_LOCAL_PROXY` | 跟随 `STANDALONE_USE_HTTPS` | 裸机前置本机反代时识别 `X-Forwarded-Proto` 并只从回环地址的 `X-Forwarded-For` 取真实 IP；直连保持 false |
-| `X_FRAME_OPTIONS` | `SAMEORIGIN` | 裸机无 Nginx 时 SimpleUI 的 iframe 不被拦截；默认 Django 为 DENY |
+| `X_FRAME_OPTIONS` | `DENY` | 原生 Admin 不使用 iframe，恢复 Django 默认严格策略；派生项目确有内嵌页面时可覆盖 |
 | `CSRF_HEADER_NAME` | `HTTP_X_CSRFTOKEN` | 既有前端传 `X-CSRF-Token` 时改这里即可零改代码对齐 |
 | `SESSION_COOKIE_AGE` | `1200` | 会话时长（秒） |
 | `MAX_UPLOAD_MB` | `50` | 单次上传上限，同时作用于 `DATA_UPLOAD_MAX_MEMORY_SIZE` 与 `FILE_UPLOAD_MAX_MEMORY_SIZE` |
@@ -126,6 +126,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 | `REDIS_HOST` / `REDIS_PORT` | `redis` / `6379` | Docker 模式缓存/队列地址；外部 Redis 实例同理 |
 | `LOG_DIR/STATIC_ROOT/MEDIA_ROOT/CACHE_DIR` | `django/{logs,staticfiles,media,data/cache}` | compose 与裸机共用 |
 | `AXES_FAILURE_LIMIT` / `AXES_COOLOFF_MINUTES` | `5` / `60` | 登录失败锁定阈值与冷却分钟数 |
+| `AUDIT_RETENTION_DAYS` | `180` | 审计日志保留天数，供 `audit.tasks.clean_old_audit_logs` 使用 |
 | `WHEEL_DIR` | `wheelhouse` | `wheel:download` 输出目录，也是离线安装来源 |
 | `WHEEL_PLATFORM` | `manylinux2014_x86_64` | 目标平台；`native` 表示按构建机当前平台 |
 | `WHEEL_PYTHON` / `WHEEL_ABI` | `3.12` / `cp312` | 跨平台下载的目标版本 |
@@ -141,18 +142,16 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 - 生产环境拦截空/`django-insecure` 的 SECRET_KEY、`ALLOWED_HOSTS=*`、默认弱口令 `Postgres1234`/`Redis1234`。
 - `job_detail` 加 `staff_member_required`；任务详情只在未结束状态轮询，避免 `location.reload()` 死循环。
-- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头（含 `X-Forwarded-Proto`），裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 最右侧合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。本机反代时建议 `STANDALONE_HOST=127.0.0.1`，避免外部直连端口伪造 https 标记。
+- RealIPMiddleware 在 SecurityMiddleware 之后、AuditContextMiddleware 与 Axes 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头（含 `X-Forwarded-Proto`），裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 最右侧合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。本机反代时建议 `STANDALONE_HOST=127.0.0.1`，避免外部直连端口伪造 https 标记。
 - Axes 锁定响应由 `common.utils.axes.axes_lockout_response` 同时支持 admin HTML 与 `/api/` / JSON 请求的 403 JSON；`django/` 内禁止 `csrf_exempt` 与 `_dont_enforce_csrf_checks`（契约门禁）。
 - `django/` 内禁止业务裸 SQL（AST 判定，仅内置豁免健康检查 `SELECT 1` 与 WAL `PRAGMA`）；特权/守护脚本放 `django/` 之外并在 `.contract.json` 的 `external_boundaries` 登记。
-- UserResource 在 `before_import` 剔除全空行（django-import-export 4.4.6 没有 `SkipRow`），带隐藏空行的 Excel 不会再整批导入失败。
 - Job 与 JobLog 管理页只读：禁止新增/编辑/删除，防止构造 POST 改任务/日志状态。
-- Excel 导入新用户密码留空（或只敲空格）时自动设为不可用密码，只能由管理员重置。
 - HTML 邮件对 `username`/`password` 做 `html.escape()`；测试不再硬编码个人邮箱。
 - `/health/` 同时检查数据库连通性，失败返回 503。
 
 ## 7. 接入契约（给派生项目）
 
-[CONTRACT.md](CONTRACT.md) 定义 v2 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、Admin/Auditlog/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 22 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / SimpleUI / import-export / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
+[CONTRACT.md](CONTRACT.md) 定义 v2.1 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 24 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
 
 ```bash
 ./start.sh contract:check                  # 检查当前项目
@@ -161,7 +160,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh contract:check --strict         # WARN 也算失败
 ```
 
-检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
+检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2.1 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
 
 ### 7.1 任务中心接口（派生项目直接复用）
 
@@ -176,9 +175,33 @@ GET /jobs/<id>/logs/?after_id=<int>&limit=500  # staff：增量拉取，上限 2
 
 派生项目要加自己的任务处理器，在自己的 `AppConfig.ready()` 里调 `from jobs.handlers.registry import register_handler; register_handler('my_type', MyHandler)` 即可，不用改母版的 `registry.py`。
 
+### 7.2 统一审计接口（独立 audit app）
+
+审计是独立 Django App `django/audit/`，不放在 `common` 里；业务代码只调 `audit_log()`，不直接写 `AuditLog`：
+
+```python
+from audit.services import audit_log
+
+audit_log(
+    request=request,             # 自动取操作人、真实 IP、request_id
+    action='update',             # create / update / delete / login / ...
+    module='用户管理',
+    instance=user,               # 自动拆出 object_type / object_id / object_repr
+    changes={'phone': {'old': '138...', 'new': '139...'}},
+    message='修改用户手机号',
+)
+```
+
+- 模型 `AuditLog`：UUID 主键、操作人外键（可空）+ `actor_name` 快照、`created_at`、`action`、`module`、对象三元组、`remote_addr`、`request_id`、`changes`/`extra` JSONField；索引 `(created_at, action)`、`(module, created_at)`。
+- 敏感字段统一脱敏：`password/token/secret/cookie/session/csrf/authorization/api_key` 等键的值写成 `***`；绝不记录凭据明文。
+- `AuditContextMiddleware` 生成/透传 `X-Request-ID`（清洗后写入响应头），并用 `ContextVar` 提供当前请求上下文，兼容 Waitress 线程与 ASGI。
+- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；`password_change`、`permission_change` 作为安全事件单独留痕。`core.UserAdmin` 已接入。
+- 审计后台 `AuditLogAdmin` 只读，提供时间/操作人/IP/动作/模块筛选与分页，禁止新增/修改/删除历史。
+- 登录、退出、登录失败、Axes 账号锁定由 `audit/signals.py` 自动记录；清理任务 `audit.tasks.clean_old_audit_logs` 默认不进 Beat，按 `AUDIT_RETENTION_DAYS` 显式触发。
+
 验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
 
 ```bash
-python3 django/manage.py test core common jobs
+python3 django/manage.py test core common jobs audit
 python3 scripts/contract_check.py . --strict   # 期望 0 FAIL / 0 WARN
 ```

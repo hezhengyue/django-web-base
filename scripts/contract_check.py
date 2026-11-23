@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/contract_check.py
-"""接入契约 v2 的机器可读检查器（CONTRACT.md 的判定实现）。
+"""接入契约 v2.1 的机器可读检查器（CONTRACT.md 的判定实现）。
 
 只用标准库 + AST 读源码，绝不 import Django settings：
   - 不触发 import 阶段的目录创建 / 环境变量校验
@@ -18,7 +18,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-CONTRACT_VERSION = "v2"
+CONTRACT_VERSION = "v2.1"
 VALID_TIERS = (1, 2, 3)
 
 TIER_TITLES = {
@@ -47,7 +47,8 @@ SQL_PREFIXES = (
 )
 
 REAL_IP = "common.middleware.real_ip.RealIPMiddleware"
-AUDITLOG_MW = "auditlog.middleware.AuditlogMiddleware"
+AUDIT_CTX_MW = "audit.middleware.AuditContextMiddleware"
+AUTH_MW = "django.contrib.auth.middleware.AuthenticationMiddleware"
 AXES_MW = "axes.middleware.AxesMiddleware"
 
 
@@ -123,7 +124,7 @@ def parse_python(path: Path) -> tuple[ast.Module | None, str | None]:
 def list_sequence(tree: ast.Module | None, name: str) -> list[str] | None:
     """按源码顺序收集模块级 NAME = [...] / NAME += [...] 中的字符串常量。
 
-    顺序有语义：校验中间件先后、simpleui 必须排在 admin 之前。
+    顺序有语义：校验中间件先后（RealIP → 审计上下文 → Axes，Axes 收尾）。
     返回 None 表示该变量没有模块级赋值；空列表表示有赋值但无字符串元素。
     """
     if tree is None:
@@ -360,11 +361,68 @@ def check_middleware_order(middleware_seq: list[str] | None) -> bool:
     seq = middleware_seq or []
     try:
         real_ip_at = seq.index(REAL_IP)
-        auditlog_at = seq.index(AUDITLOG_MW)
+        audit_ctx_at = seq.index(AUDIT_CTX_MW)
+        auth_at = seq.index(AUTH_MW)
         axes_at = seq.index(AXES_MW)
     except ValueError:
         return False
-    return real_ip_at < auditlog_at and real_ip_at < axes_at and axes_at == len(seq) - 1
+    return (
+        real_ip_at < audit_ctx_at
+        and audit_ctx_at < auth_at
+        and real_ip_at < axes_at
+        and axes_at == len(seq) - 1
+    )
+
+
+def has_audit_module(root: Path) -> bool:
+    """独立 audit app：models.py 定义 AuditLog，services.py 定义 audit_log。"""
+    model_tree, _ = parse_python(root / "django" / "audit" / "models.py")
+    service_tree, _ = parse_python(root / "django" / "audit" / "services.py")
+    if model_tree is None or service_tree is None:
+        return False
+
+    has_model = any(
+        isinstance(node, ast.ClassDef)
+        and node.name == "AuditLog"
+        and any(dotted_name(base).endswith("Model") for base in node.bases)
+        for node in model_tree.body
+    )
+    has_service = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "audit_log"
+        for node in service_tree.body
+    )
+    return has_model and has_service
+
+
+def has_audit_append_only(root: Path) -> bool:
+    """v2.1：models.py 必须定义 AuditLogQuerySet 与 AuditLogImmutable。"""
+    tree, _ = parse_python(root / "django" / "audit" / "models.py")
+    if tree is None:
+        return False
+    classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+    return {"AuditLogQuerySet", "AuditLogImmutable"} <= classes
+
+
+def scan_audit_direct_writes(root: Path) -> list[str]:
+    """v2.1：业务代码不得直接 create/update/delete 审计记录。
+
+    排除 django/audit/ 自身（服务层、清理通道、测试）与所有测试文件，
+    避免检查器把底座自己的实现与测试夹具判为违规。
+    """
+    hits: list[str] = []
+    for rel, _path, tree in iter_python_files(root):
+        if rel.startswith("django/audit/") or is_test_file(rel):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr not in ("create", "update", "bulk_update", "delete"):
+                continue
+            full = dotted_name(node.func)
+            if full.startswith("AuditLog.objects.") or ".audit_logs." in full:
+                hits.append(f"{rel}:{node.lineno} ({full})")
+    return sorted(set(hits))
 
 
 def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
@@ -481,10 +539,27 @@ def check_project(root: Path) -> Report:
                  "FAIL", 1, "auth_middleware", "MIDDLEWARE 含 AuthenticationMiddleware")
     report.check("django.contrib.admin" in apps, "FAIL", 1, "admin_app",
                  "INSTALLED_APPS 含 django.contrib.admin")
-    report.check("auditlog" in apps, "FAIL", 1, "auditlog_app",
-                 "INSTALLED_APPS 含 auditlog")
-    report.check(AUDITLOG_MW in middleware, "FAIL", 1, "auditlog_middleware",
-                 "MIDDLEWARE 含 AuditlogMiddleware")
+    report.check(
+        "audit.apps.AuditConfig" in apps or "audit" in apps,
+        "FAIL", 1, "audit_app",
+        "INSTALLED_APPS 含独立 audit app（audit.apps.AuditConfig）",
+    )
+    report.check(
+        has_audit_module(root), "FAIL", 1, "audit_service",
+        "django/audit/ 定义 AuditLog 模型与 audit_log() 统一入口",
+        "不得引入第三方审计插件，也不得把审计代码散落在业务模块",
+    )
+    report.check(
+        has_audit_append_only(root), "FAIL", 1, "audit_append_only",
+        "django/audit/models.py 定义 AuditLogQuerySet 与 AuditLogImmutable（只追加）",
+        "业务不得绕过只追加约束直接改审计记录",
+    )
+    direct_writes = scan_audit_direct_writes(root)
+    report.check(
+        not direct_writes, "FAIL", 1, "audit_single_entry",
+        "业务代码只通过 audit.services.audit_log() 写审计",
+        "命中：" + ", ".join(direct_writes) if direct_writes else "",
+    )
     report.check("axes" in apps, "FAIL", 1, "axes_app", "INSTALLED_APPS 含 axes")
     report.check(AXES_MW in middleware, "FAIL", 1, "axes_middleware",
                  "MIDDLEWARE 含 AxesMiddleware")
@@ -494,7 +569,7 @@ def check_project(root: Path) -> Report:
                  "MIDDLEWARE 含 RealIPMiddleware")
     report.check(
         check_middleware_order(middleware), "FAIL", 1, "middleware_order",
-        "RealIP 在 Auditlog/Axes 之前，且 AxesMiddleware 为最后一项",
+        "RealIP → AuditContextMiddleware → AuthenticationMiddleware，且 AxesMiddleware 为最后一项",
         f"当前顺序：{' → '.join(middleware) if middleware else '(空)'}",
     )
     report.check(
@@ -555,13 +630,6 @@ def check_project(root: Path) -> Report:
 
     # ================= 第 2 层：底座可选能力（软报告） =================
     report.info("jobs" in apps, 2, "jobs_app", "jobs 已启用")
-    simpleui_at = apps.index("simpleui") if "simpleui" in apps else -1
-    admin_at = apps.index("django.contrib.admin") if "django.contrib.admin" in apps else -1
-    report.info(
-        simpleui_at >= 0 and admin_at >= 0 and simpleui_at < admin_at,
-        2, "simpleui_app", "simpleui 已启用且排在 admin 之前",
-    )
-    report.info("import_export" in apps, 2, "import_export_app", "import_export 已启用")
     report.info("STANDALONE" in (settings_source or ""), 2, "dual_mode", "保留双模式开关")
     report.info(
         any(is_test_file(rel) for rel, _path, _tree in iter_python_files(root)),
@@ -635,7 +703,7 @@ def build_json(report: Report) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="检查 Django 项目是否符合 django-web-base 接入契约 v2"
+        description="检查 Django 项目是否符合 django-web-base 接入契约 v2.1"
     )
     parser.add_argument("root", nargs="?", default=".", help="项目根目录（默认当前目录）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")

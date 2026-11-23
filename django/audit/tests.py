@@ -1,0 +1,334 @@
+"""独立审计 app 单测：入口、脱敏、上下文、Admin、信号、清理。"""
+from datetime import timedelta
+from io import StringIO
+from unittest.mock import Mock
+
+from django.core.management import call_command
+
+from django.contrib import admin
+from django.contrib.auth import get_user_model
+from django.contrib.auth.signals import (
+    user_logged_in, user_logged_out, user_login_failed,
+)
+from django.http import HttpResponse
+from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone
+
+from audit.admin import AuditLogAdmin, AuditModelAdmin
+from audit.middleware import AuditContextMiddleware, get_current_request
+from audit.models import AuditLog, AuditLogImmutable
+from audit.services import audit_log, export_audit_csv, query_audit_logs
+from audit.tasks import clean_old_audit_logs
+from audit.utils import model_to_changes, sanitize_changes, sanitize_value
+
+
+class AuditLogServiceTest(TestCase):
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username='alice', password='pass12345', phone='13800000000'
+        )
+        self.factory = RequestFactory()
+
+    def _request(self, **extra):
+        request = self.factory.post('/admin/core/user/1/change/', **extra)
+        request.user = self.user
+        request._real_ip = '203.0.113.9'
+        request.META['REMOTE_ADDR'] = '203.0.113.9'
+        request.audit_request_id = 'req-001'
+        return request
+
+    def test_log_audit_extracts_actor_ip_and_request_id(self):
+        entry = audit_log(
+            request=self._request(), action='update', module='用户管理',
+            instance=self.user, changes={'phone': {'old': '138', 'new': '139'}},
+            message='修改手机号',
+        )
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.actor, self.user)
+        self.assertEqual(entry.actor_name, 'alice')
+        self.assertEqual(entry.remote_addr, '203.0.113.9')
+        self.assertEqual(entry.request_id, 'req-001')
+        self.assertEqual(entry.object_type, 'core.User')
+        self.assertEqual(entry.object_id, str(self.user.pk))
+        self.assertEqual(entry.changes['phone']['new'], '139')
+
+    def test_log_audit_without_request(self):
+        with override_settings(AUDIT_FALLBACK_ACTOR='admin'):
+            entry = audit_log(action='system_task', module='任务中心', message='定时任务')
+        self.assertIsNone(entry.actor)
+        self.assertEqual(entry.actor_name, 'admin')
+        self.assertEqual(entry.remote_addr, '')
+
+    def test_default_fallback_actor_is_blank(self):
+        with override_settings(AUDIT_FALLBACK_ACTOR=''):
+            entry = audit_log(action='system_task')
+        self.assertEqual(entry.actor_name, '')
+
+    def test_string_actor_downgrades_to_snapshot(self):
+        for value in ('admin', 42, object()):
+            entry = audit_log(action='legacy', actor=value)
+            self.assertIsNotNone(entry)
+            self.assertIsNone(entry.actor)
+            self.assertEqual(entry.actor_name, str(getattr(value, 'username', '') or value)[:150])
+
+    def test_explicit_actor_name_wins(self):
+        entry = audit_log(
+            action='legacy', request=self._request(), actor='admin', actor_name='system',
+        )
+        self.assertIsNone(entry.actor)
+        self.assertEqual(entry.actor_name, 'system')
+
+    def test_write_failure_returns_none(self):
+        from unittest.mock import patch
+        with patch('audit.services.AuditLog.objects.create', side_effect=ValueError('bad actor')):
+            self.assertIsNone(audit_log(action='x', actor='admin'))
+
+    def test_long_message_is_not_truncated_at_2000(self):
+        entry = audit_log(action='x', message='a' * 5000)
+        self.assertEqual(len(entry.message), 5000)
+
+    def test_sensitive_fields_are_masked(self):
+        entry = audit_log(
+            action='update', module='安全事件',
+            changes={
+                'password': 'secret-hash',
+                'phone': {'old': '138', 'new': '139'},
+                'api_token': 'abc',
+            },
+            extra={'cookie': 'sid=1', 'count': 2},
+        )
+        self.assertEqual(entry.changes['password'], '***')
+        self.assertEqual(entry.changes['api_token'], '***')
+        self.assertEqual(entry.changes['phone']['new'], '139')
+        self.assertEqual(entry.extra['cookie'], '***')
+        self.assertEqual(entry.extra['count'], 2)
+
+    def test_sanitize_helpers(self):
+        self.assertEqual(sanitize_value({'ACCESS_KEY': 'x'}), {'ACCESS_KEY': '***'})
+        self.assertEqual(sanitize_changes({'password': 'x', 'name': 'n'}), {'name': 'n'})
+        changes = model_to_changes(None, self.user, ['phone', 'password'])
+        self.assertIn('phone', changes)
+        self.assertNotIn('password', changes)
+        self.assertNotIn('last_login', changes)
+
+    def test_admin_list_display_and_permissions(self):
+        model_admin = AuditLogAdmin(AuditLog, admin.site)
+        request = self._request()
+        self.assertFalse(model_admin.has_add_permission(request))
+        self.assertFalse(model_admin.has_change_permission(request))
+        self.assertFalse(model_admin.has_delete_permission(request))
+        self.assertIn('created_at', model_admin.list_display)
+        self.assertIn('remote_addr', model_admin.list_display)
+        self.assertEqual(model_admin.ordering, ('-created_at',))
+
+
+class AuditAdminMixinTest(TestCase):
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username='bob', password='pass12345', phone='13800000000',
+            is_staff=True, is_superuser=True,
+        )
+        self.factory = RequestFactory()
+        self.request = self.factory.post('/admin/core/user/1/change/')
+        self.request.user = self.user
+        self.request._real_ip = '10.0.0.1'
+        self.request.audit_request_id = 'req-admin'
+        from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+        self.model_admin = AuditModelAdmin(get_user_model(), admin.site)
+        self.assertTrue(issubclass(BaseUserAdmin, admin.ModelAdmin))
+
+    def test_save_model_records_changes_and_security_events(self):
+        self.user.phone = '13900000000'
+        self.user.set_password('NewPass12345')
+        self.user.is_staff = False
+        form = Mock(changed_data=['phone', 'password', 'is_staff'])
+        self.model_admin.save_model(self.request, self.user, form, True)
+
+        audit = AuditLog.objects.filter(action='update')
+        self.assertTrue(audit.exists())
+        self.assertIn('phone', audit.first().changes)
+        self.assertNotIn('password', audit.first().changes)
+        self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
+        self.assertTrue(AuditLog.objects.filter(action='permission_change').exists())
+
+    def test_create_and_delete_records(self):
+        new_user = get_user_model()(username='carol')
+        self.model_admin.save_model(self.request, new_user, Mock(changed_data=[]), False)
+        self.assertTrue(AuditLog.objects.filter(action='create').exists())
+
+        self.model_admin.delete_model(self.request, new_user)
+        self.assertTrue(AuditLog.objects.filter(action='delete').exists())
+
+
+class AuditMiddlewareTest(TestCase):
+
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.middleware = AuditContextMiddleware(lambda r: HttpResponse())
+
+    def test_request_id_from_header_and_cleanup(self):
+        request = self.factory.get('/', HTTP_X_REQUEST_ID='abc-123')
+        self.middleware.process_request(request)
+        self.assertEqual(request.audit_request_id, 'abc-123')
+        self.assertIs(get_current_request(), request)
+
+        response = self.middleware.process_response(request, HttpResponse())
+        self.assertEqual(response['X-Request-ID'], 'abc-123')
+        self.assertIsNone(get_current_request())
+
+    def test_bad_header_gets_generated_id(self):
+        request = self.factory.get('/', HTTP_X_REQUEST_ID='bad id!<script>')
+        self.middleware.process_request(request)
+        self.assertNotEqual(request.audit_request_id, 'bad id!<script>')
+        self.assertEqual(len(request.audit_request_id), 16)
+        self.middleware.process_response(request, HttpResponse())
+
+
+class AuditSignalTest(TestCase):
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username='dave', password='pass12345'
+        )
+        self.request = RequestFactory().post('/admin/login/')
+        self.request.audit_request_id = 'req-login'
+
+    def test_login_logout_failed_signals(self):
+        user_logged_in.send(sender=self.__class__, request=self.request, user=self.user)
+        self.assertTrue(AuditLog.objects.filter(action='login').exists())
+
+        user_logged_out.send(sender=self.__class__, request=self.request, user=self.user)
+        self.assertTrue(AuditLog.objects.filter(action='logout').exists())
+
+        user_login_failed.send(
+            sender=self.__class__,
+            credentials={'username': 'dave', 'password': 'must-not-be-logged'},
+            request=self.request,
+        )
+        failed = AuditLog.objects.get(action='login_failed')
+        self.assertEqual(failed.object_repr, 'dave')
+        self.assertNotIn('must-not-be-logged', failed.message)
+        self.assertNotIn('must-not-be-logged', str(failed.extra))
+
+    @override_settings(AUDIT_CAPTURE_EVENTS=('logout', 'login_failed', 'lockout'))
+    def test_capture_events_can_disable_login(self):
+        user_logged_in.send(sender=self.__class__, request=self.request, user=self.user)
+        self.assertFalse(AuditLog.objects.filter(action='login').exists())
+        user_logged_out.send(sender=self.__class__, request=self.request, user=self.user)
+        self.assertTrue(AuditLog.objects.filter(action='logout').exists())
+
+    @override_settings(AUDIT_CAPTURE_EVENTS='lockout')
+    def test_capture_events_accepts_comma_separated_string(self):
+        user_logged_in.send(sender=self.__class__, request=self.request, user=self.user)
+        self.assertFalse(AuditLog.objects.filter(action='login').exists())
+        from axes.signals import user_locked_out
+        user_locked_out.send(
+            sender=self.__class__, request=self.request,
+            username='dave', ip_address='203.0.113.7',
+        )
+        self.assertTrue(AuditLog.objects.filter(action='lockout').exists())
+
+    @override_settings(AUDIT_CAPTURE_EVENTS='logout,login_failed')
+    def test_capture_events_string_with_multiple_items(self):
+        user_logged_in.send(sender=self.__class__, request=self.request, user=self.user)
+        user_logged_out.send(sender=self.__class__, request=self.request, user=self.user)
+        self.assertFalse(AuditLog.objects.filter(action='login').exists())
+        self.assertTrue(AuditLog.objects.filter(action='logout').exists())
+
+    def test_axes_lockout_signal(self):
+        from axes.signals import user_locked_out
+
+        user_locked_out.send(
+            sender=self.__class__, request=self.request,
+            username='dave', ip_address='203.0.113.7',
+        )
+        locked = AuditLog.objects.get(action='lockout')
+        self.assertEqual(locked.remote_addr, '203.0.113.7')
+        self.assertEqual(locked.extra['event_type'], 'security')
+
+
+class AuditQueryAndExportTest(TestCase):
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username='erin', password='pass12345')
+        audit_log(action='login', module='安全事件', actor=self.user, message='登录成功')
+        audit_log(action='update', module='用户管理', actor='admin', message='=1+1 危险公式')
+
+    def test_query_filters(self):
+        self.assertEqual(query_audit_logs(action='login').count(), 1)
+        self.assertEqual(query_audit_logs(actor='admin').count(), 1)
+        self.assertEqual(query_audit_logs(module='安全').count(), 1)
+        self.assertEqual(query_audit_logs(q='危险').count(), 1)
+        self.assertEqual(query_audit_logs(since='2999-01-01').count(), 0)
+        self.assertEqual(len(query_audit_logs(limit=9999)), 2)
+
+    def test_csv_bom_and_formula_neutralized(self):
+        response = export_audit_csv(query_audit_logs())
+        content = response.content.decode('utf-8-sig')
+        self.assertIn('操作人', content)
+        self.assertIn("'=1+1 危险公式", content)
+        self.assertTrue(response.content.startswith(b'\xef\xbb\xbf'))
+
+
+class AuditAppendOnlyTest(TestCase):
+
+    def setUp(self):
+        self.entry = audit_log(action='x', message='original')
+
+    def test_queryset_mutations_blocked(self):
+        with self.assertRaises(AuditLogImmutable):
+            AuditLog.objects.update(action='y')
+        with self.assertRaises(AuditLogImmutable):
+            AuditLog.objects.bulk_update([self.entry], ['action'])
+        with self.assertRaises(AuditLogImmutable):
+            AuditLog.objects.all().delete()
+
+    def test_instance_mutations_blocked(self):
+        with self.assertRaises(AuditLogImmutable):
+            self.entry.save()
+        with self.assertRaises(AuditLogImmutable):
+            self.entry.delete()
+        self.assertEqual(AuditLog.objects.get(pk=self.entry.pk).message, 'original')
+
+
+class AuditPurgeCommandTest(TestCase):
+
+    def test_dry_run_does_not_delete(self):
+        audit_log(action='old', message='x')
+        out = StringIO()
+        call_command('audit_purge', days=0, dry_run=True, stdout=out)
+        self.assertIn('[dry-run]', out.getvalue())
+        self.assertEqual(AuditLog.objects.count(), 1)
+
+    def test_purge_deletes_and_leaves_marker(self):
+        audit_log(action='old', message='x')
+        out = StringIO()
+        call_command('audit_purge', days=0, stdout=out)
+        self.assertFalse(AuditLog.objects.filter(action='old').exists())
+        self.assertTrue(AuditLog.objects.filter(action='audit.expire').exists())
+
+
+class CleanOldAuditLogsTest(TestCase):
+
+    def test_cleanup_respects_days(self):
+        AuditLog.objects.create(
+            action='old', created_at=timezone.now() - timedelta(days=200)
+        )
+        AuditLog.objects.create(
+            action='recent', created_at=timezone.now() - timedelta(days=10)
+        )
+        deleted = clean_old_audit_logs(days=180)
+        self.assertEqual(deleted, 1)
+        self.assertTrue(AuditLog.objects.filter(action='recent').exists())
+        self.assertFalse(AuditLog.objects.filter(action='old').exists())
+        marker = AuditLog.objects.get(action='audit.expire')
+        self.assertEqual(marker.extra['deleted'], 1)
+
+    @override_settings(AUDIT_RETENTION_DAYS=30)
+    def test_default_days_from_settings(self):
+        AuditLog.objects.create(
+            action='old', created_at=timezone.now() - timedelta(days=60)
+        )
+        self.assertEqual(clean_old_audit_logs(), 1)

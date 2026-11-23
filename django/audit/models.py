@@ -1,0 +1,106 @@
+import uuid
+from datetime import timedelta
+
+from django.conf import settings
+from django.db import models
+from django.utils import timezone
+
+
+class AuditLogImmutable(Exception):
+    """审计记录不可变：任何修改或删除尝试都抛出此异常。"""
+
+
+class AuditLogQuerySet(models.QuerySet):
+    """审计记录查询集：update/bulk_update/delete 一律禁止。
+
+    唯一合法的删除通道是 expire_audit_logs()，它直接调父类 delete 绕过拦截，
+    并写一条 audit.expire 自留痕。
+    """
+
+    def update(self, **kwargs):
+        raise AuditLogImmutable('审计记录不可 update')
+
+    def bulk_update(self, *args, **kwargs):
+        raise AuditLogImmutable('审计记录不可 bulk_update')
+
+    def delete(self):
+        raise AuditLogImmutable('审计记录不可 delete，清理请用 expire_audit_logs()')
+
+    def expire_audit_logs(self, *, before=None, days=None):
+        """清理过期审计记录，并留一条 audit.expire 自留痕。
+
+        绕过本 QuerySet 的 delete 拦截走底层删除；自留痕本身排除在清理范围外，
+        避免下次清理把自己的痕迹吃掉。返回实际删除条数。
+        """
+        if before is None:
+            days = getattr(settings, 'AUDIT_RETENTION_DAYS', 180) if days is None else days
+            before = timezone.now() - timedelta(days=int(days))
+        qs = self.filter(created_at__lt=before).exclude(action='audit.expire')
+        # 直接调父类实现，绕过子类 future 的 delete 拦截。
+        deleted, _ = models.QuerySet.delete(qs)
+
+        # 局部导入避免 services -> models 循环导入。
+        from .services import audit_log
+        audit_log(
+            action='audit.expire', module='审计',
+            message=f'清理 {deleted} 条 {before:%Y-%m-%d %H:%M} 之前的审计记录',
+            extra={'deleted': deleted, 'before': before.isoformat()},
+        )
+        return deleted
+
+
+class AuditLog(models.Model):
+    """统一操作审计记录。
+
+    设计要点：
+    - actor 可为空（系统任务 / 匿名请求），actor_name 保存操作人快照；
+    - 对象用 object_type + object_id 记录，不使用 GenericForeignKey；
+    - changes / extra 用 JSONField，敏感字段在写入前统一脱敏；
+    - 不记录密码、Token、Secret、Cookie。
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True, verbose_name='操作时间')
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='+',
+        db_index=True,
+        verbose_name='操作人',
+    )
+    actor_name = models.CharField(max_length=150, blank=True, default='', db_index=True, verbose_name='操作人快照')
+    action = models.CharField(max_length=50, db_index=True, verbose_name='动作')
+    module = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='模块')
+    object_type = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='对象类型')
+    object_id = models.CharField(max_length=64, blank=True, default='', db_index=True, verbose_name='对象 ID')
+    object_repr = models.CharField(max_length=255, blank=True, default='', verbose_name='对象名称')
+    remote_addr = models.CharField(max_length=64, blank=True, default='', verbose_name='来源 IP')
+    request_id = models.CharField(max_length=64, blank=True, default='', db_index=True, verbose_name='请求 ID')
+    changes = models.JSONField(default=dict, blank=True, verbose_name='变更内容')
+    message = models.TextField(blank=True, default='', verbose_name='操作描述')
+    extra = models.JSONField(default=dict, blank=True, verbose_name='扩展信息')
+
+    objects = AuditLogQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = '操作审计'
+        verbose_name_plural = '操作审计'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['created_at', 'action'], name='audit_created_action_idx'),
+            models.Index(fields=['module', 'created_at'], name='audit_module_created_idx'),
+        ]
+
+    def save(self, *args, **kwargs):
+        # objects.create() / bulk_create() 走新增，放行；已存在的记录不可重写。
+        if not self._state.adding:
+            raise AuditLogImmutable('审计记录不可修改')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise AuditLogImmutable('审计记录不可删除，清理请用 expire_audit_logs()')
+
+    def __str__(self):
+        return f'{self.created_at:%Y-%m-%d %H:%M:%S} {self.actor_name or "-"} {self.action} {self.object_repr}'
