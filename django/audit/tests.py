@@ -249,13 +249,23 @@ class AuditRealWorldRegressionTest(TestCase):
         url = f'/admin/core/user/{self.user.pk}/password/'
         response = self.client.post(url, {'password1': 'NewPass12345', 'password2': 'NewPass12345'})
         self.assertEqual(response.status_code, 302)
-        self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
+        entry = AuditLog.objects.get(action=AuditAction.PASSWORD_CHANGE)
+        self.assertEqual(entry.actor, self.user)
+        self.assertEqual(entry.actor_name, 'frank')
+        self.assertEqual(entry.object_id, str(self.user.pk))
 
+    @override_settings(AUDIT_FALLBACK_ACTOR='')
     def test_password_change_via_set_password_is_audited(self):
+        """无请求上下文的改密不能把目标用户错记成操作人。"""
         entry_user = get_user_model().objects.get(pk=self.user.pk)
-        entry_user.set_password('AnotherPass123')
-        entry_user.save()
-        self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
+        with patch('audit.signals.get_current_request', return_value=None), \
+                patch('audit.services.get_current_request', return_value=None):
+            entry_user.set_password('AnotherPass123')
+            entry_user.save()
+        entry = AuditLog.objects.get(action=AuditAction.PASSWORD_CHANGE)
+        self.assertIsNone(entry.actor)
+        self.assertEqual(entry.actor_name, '')
+        self.assertEqual(entry.object_id, str(self.user.pk))
 
     def test_non_password_update_fields_do_not_query_or_audit(self):
         """登录等只更新 last_login 的保存不再多查 password，也不写改密日志。"""
@@ -429,6 +439,22 @@ class AuditAdminMixinTest(TestCase):
         self.model_admin.delete_model(self.request, new_user)
         self.assertTrue(AuditLog.objects.filter(action='delete').exists())
 
+    def test_delete_queryset_records_total_and_capped_snapshots(self):
+        users = [
+            get_user_model().objects.create(username=f'bulk-{i}')
+            for i in range(55)
+        ]
+        queryset = get_user_model().objects.filter(pk__in=[u.pk for u in users])
+        self.model_admin.delete_queryset(self.request, queryset)
+
+        entry = AuditLog.objects.get(action=AuditAction.BULK_DELETE)
+        self.assertEqual(entry.event_type, AuditEventType.BUSINESS)
+        self.assertEqual(entry.module, '用户管理')
+        self.assertEqual(entry.message, '批量删除 55 条')
+        self.assertEqual(entry.extra['count'], 55)
+        self.assertEqual(len(entry.extra['objects']), 50)
+        self.assertFalse(get_user_model().objects.filter(pk__in=[u.pk for u in users]).exists())
+
 
 class AuditMiddlewareTest(TestCase):
 
@@ -552,6 +578,16 @@ class AuditQueryAndExportTest(TestCase):
         self.assertEqual(query_audit_logs(event_type=AuditEventType.SECURITY).count(), 1)
         self.assertEqual(build_audit_queryset(event_type=AuditEventType.BUSINESS).count(), 1)
         self.assertEqual(build_audit_queryset(event_type=AuditEventType.SYSTEM).count(), 0)
+
+    def test_invalid_time_argument_raises_instead_of_full_scan(self):
+        with self.assertRaises(ValueError):
+            query_audit_logs(since='not-a-date')
+        with self.assertRaises(ValueError):
+            build_audit_queryset(until='2026/13/99')
+        # 未传或全空白仍表示不加该筛选条件。
+        self.assertEqual(query_audit_logs(since='').count(), 2)
+        self.assertEqual(build_audit_queryset(since=None).count(), 2)
+        self.assertEqual(build_audit_queryset(until='   ').count(), 2)
 
     def test_csv_bom_and_formula_neutralized(self):
         response = export_audit_csv(query_audit_logs())

@@ -132,18 +132,20 @@ class AuditModelAdmin(admin.ModelAdmin):
 
     def delete_queryset(self, request, queryset):
         module = self._module_name()
-        snapshots = [object_info(obj) for obj in queryset]
+        # 总数走 COUNT(*)，只把前 50 条物化成快照，避免大批量删除时全量拉实例进内存。
+        total = queryset.count()
+        snapshots = [object_info(obj) for obj in queryset[:50]]
         super().delete_queryset(request, queryset)
         audit_log(
             request=request, action=AuditAction.BULK_DELETE,
             event_type=AuditEventType.BUSINESS, module=module,
-            message=f'批量删除 {len(snapshots)} 条',
+            message=f'批量删除 {total} 条',
             extra={
                 'admin': True,
-                'count': len(snapshots),
+                'count': total,
                 'objects': [
                     {'object_type': t, 'object_id': i, 'object_repr': r}
-                    for t, i, r in snapshots[:50]
+                    for t, i, r in snapshots
                 ],
             },
         )

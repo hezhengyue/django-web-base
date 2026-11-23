@@ -116,7 +116,9 @@ def on_user_password_change(sender, instance, **kwargs):
     request = get_current_request()
     actor = getattr(request, 'user', None) if request is not None else None
     if actor is None or not getattr(actor, 'is_authenticated', False):
-        actor = instance
+        # 无登录操作人时不能把目标用户记成 actor：后台任务/CLI 改密没有操作人，
+        # 目标用户已由 instance=instance 落到对象三元组，actor 交给 fallback 规则处理。
+        actor = None
     audit_log(
         request=request, action=AuditAction.PASSWORD_CHANGE,
         event_type=AuditEventType.SECURITY, module=AUTH_MODULE,

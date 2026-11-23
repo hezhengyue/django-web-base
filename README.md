@@ -205,6 +205,13 @@ audit_log(
 | `business` | `create` / `update` / `delete` / `bulk_delete` | Admin 自动审计与业务增删改 |
 | `security` | `login` / `logout` / `login_failed` / `lockout` / `password_change` / `permission_change` / `export` | 认证安全信号、权限变更、审计导出 |
 | `system` | `expire` | 审计清理自留痕（`module='审计'`） |
+| `business` / `system` | `execute` | 任务执行、命令执行等业务或系统动作 |
+
+使用约定（无需额外代码拦截，按规范写即可）：
+
+1. `message` 只写操作描述，不得拼接密码、Token、Secret 等凭据明文；
+2. 业务模型的 `__str__()` 不得返回敏感凭据，因为它会被提取进 `object_repr`；
+3. 修改用户密码必须走 `set_password()` + `save()`，禁止用 `QuerySet.update(password=...)` 绕过 `pre_save`/`post_save` 信号审计。
 
 - 模型 `AuditLog`：UUID 主键、操作人外键（可空）+ `actor_name` 快照、`created_at`、`event_type`、`action`、`module`、对象三元组、`remote_addr`、`request_id`、`changes`/`extra` JSONField；复合索引 `(event_type, created_at)`、`(action, created_at)`、`(module, created_at)`、`(object_type, object_id, created_at)`，CHECK 约束 `audit_event_type_valid`。
 - 只追加：`AuditLogQuerySet` 拦 `update/bulk_update/bulk_create(update_conflicts)/delete`，`AuditLog.save()` 强制 INSERT、实例 `delete()` 抛 `AuditLogImmutable`；唯一删除通道 `expire_audit_logs()` 走底层删除并写 `(system, 审计, expire)` 自留痕，`expirable(before)` 只豁免这一三元组，业务自己的 `expire` 记录照常清理。

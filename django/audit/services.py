@@ -38,7 +38,9 @@ def _as_aware(value):
 
 
 def _parse_time(value, *, end=False):
-    if value in (None, ''):
+    # 未传或全空白字符串视为「不加该筛选条件」；其他非空值必须能解析，
+    # 否则静默返回 None 会让查询退化成无条件的全表扫描/导出。
+    if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if isinstance(value, datetime):
         return _as_aware(value)
@@ -55,7 +57,7 @@ def _parse_time(value, *, end=False):
         try:
             parsed = datetime.fromisoformat(text)
         except ValueError:
-            return None
+            raise ValueError(f'无法解析时间参数: {value!r}') from None
     return _as_aware(parsed)
 
 
