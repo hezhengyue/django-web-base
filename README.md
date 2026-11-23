@@ -29,6 +29,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 - `db`、`redis` **不映射宿主机端口**；容器间走 `django-net`。本地调试确需连接时，在 `docker-compose.yml` 里只放开 `127.0.0.1:5432:5432` / `127.0.0.1:6379:6379`。
 - 日志全部走 stdout，由 compose `json-file` 按 50MB × 5 轮转，避免多进程切割同一文件。
 - Nginx 覆盖 `X-Forwarded-For` 为 `$remote_addr`，Django 只信任该头，防 IP 伪造绕过 Axes。
+- `/media/` 由 Nginx 反代给 Django 鉴权视图（要求 staff），不再直接 `alias` 到磁盘；`/static/` 仍由 Nginx 提供。
 
 ## 2. 裸机便携模式
 
@@ -37,7 +38,6 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ```bash
 # .env 中设置：
 # STANDALONE=True
-# USE_HTTPS=false        # 内网纯 HTTP；公网请配 HTTPS 并设 true
 # HOSTS=10.1.0.90:8800   # 带端口时会自动写进 CSRF_TRUSTED_ORIGINS
 
 ./start.sh standalone:init   # 装依赖 + SQLite 迁移 + collectstatic + 管理员
@@ -45,6 +45,10 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh standalone:dev    # 调试用 runserver
 ./start.sh standalone:check  # django check
 ```
+
+> 模式归一化：`standalone:*` 命令会强制 `STANDALONE=True` 且默认按纯 HTTP 处理（忽略 `.env` 里残留的 `USE_HTTPS=true`），并把探测到的本机内网 IP 临时加入 `HOSTS`；Docker 生命周期命令（`up/init/update/dev*`）强制 `STANDALONE=False`，而 `migrate/shell` 等通用 Django 命令仍完全尊重 `.env`。裸机前面若已有 TLS 终止，显式设置 `STANDALONE_USE_HTTPS=true` 才会保留 Secure Cookie。
+
+**项目根只读的部署**：`settings.py` 在 import 阶段对运行时目录只做 best-effort 创建（失败仅告警，不中断启动），真正的预建由 `standalone:init` 承担。若项目根归 root 只读、只有专属目录归服务用户可写，设置 `RUNTIME_DIR=/var/lib/xxx` 即可把 data/staticfiles/media/logs 统一重定向到该可写区；也可单独设置 `DATA_DIR` / `STATIC_ROOT` / `MEDIA_ROOT` / `LOG_DIR` / `CACHE_DIR`（单项优先级更高）。部署流程需先建好 `RUNTIME_DIR` 并 chown 给服务用户。
 
 ### 2.1 安装 / 新增 pip 包
 
@@ -85,16 +89,10 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 - Celery 库保留以支持代码里的 `@shared_task`，但 broker 走 `memory://` 且任务同步执行，不需要 Redis。
 - SQLite 开启 WAL + `busy_timeout=20000` + `transaction_mode=IMMEDIATE`；数据文件在 `django/data/db.sqlite3`。
 - 静态文件由 WhiteNoise 托管（`collectstatic` 一次即可），SimpleUI 离线样式正常。
-- 自定义 Logo 放 `django/static/img/logo.png`：`/static/img/logo.png` 在 Docker(Nginx) 与裸机(WhiteNoise) 下都能显示；`media/` 只留给业务上传文件。
+- 自定义 Logo 放 `django/static/img/logo.png`：`/static/img/logo.png` 在 Docker(Nginx) 与裸机(WhiteNoise) 下都能显示。
+- **上传文件下载**：`/media/<path>` 统一走 Django 鉴权视图（要求 staff），匿名/非 staff 跳 admin 登录。Docker 下 Nginx 也把 `/media/` 反代给 Django，不再裸奔；Django 的 `safe_join` 会拦截 `../` 穿越。
 - 没有反向代理时，**只读取 `REMOTE_ADDR`**，同时剥离 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Port`，防止 auditlog 记假 IP。
-- 想用原生 HTTPS 又不装 Nginx：优先在 Nginx 后终止 SSL；若用 Gunicorn 直挂自签证书，**必须单进程多线程**（多 worker 会同时切割 `app.log`，SQLite 并发写入也不稳）：
-
-  ```bash
-  gunicorn config.wsgi:application --bind 0.0.0.0:8800 \
-    --workers 1 --worker-class gthread --threads 8 \
-    --certfile=cert.pem --keyfile=key.pem
-  ```
-  同时把 `.env` 的 `USE_HTTPS` 设为 `true`。
+- 裸机 Waitress 本身不提供 TLS。公网部署请在前面放反代/负载均衡终止 SSL，并设置 `STANDALONE_USE_HTTPS=true`；不要直接把 Waitress 暴露到公网 HTTP。
 
 ## 3. 开发模式（Docker 基础设施 + 本地 `.venv`）
 
@@ -109,13 +107,16 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `STANDALONE` | `False` | 双模式总开关 |
-| `USE_HTTPS` | `not DEBUG` | 与 DEBUG 解耦；控制 Cookie Secure 与 CSRF origin |
+| `USE_HTTPS` | `not DEBUG` | 与 DEBUG 解耦；控制 Cookie Secure 与 CSRF origin。裸机命令默认按 HTTP 处理 |
+| `STANDALONE_USE_HTTPS` | `false` | 裸机前置 TLS 终止时设为 `true`，否则 `standalone:*` 会忽略 `USE_HTTPS=true` |
 | `HOSTS` | 空（自动含 localhost/127.0.0.1） | 支持 `host:port` 写法 |
 | `EMAIL_ENABLED` | `False` | 关闭时用 console 后端，启动不依赖 SMTP |
 | `STANDALONE_CACHE` | `locmem` | 裸机缓存：`locmem` / `file` |
-| `DATA_DIR` | `django/data` | SQLite 与文件缓存目录 |
+| `RUNTIME_DIR` | 空 | 运行时目录统一可写区；设置后 `*DIR` 未指定的目录自动落到其下 |
+| `DATA_DIR` | `django/data` | SQLite 与文件缓存目录；单项优先级高于 `RUNTIME_DIR` |
 | `STANDALONE_HOST/PORT/THREADS` | `0.0.0.0/8800/8` | Waitress 监听参数 |
-| `LOG_DIR/STATIC_ROOT/MEDIA_ROOT` | `django/{logs,staticfiles,media}` | compose 与裸机共用 |
+| `LOG_DIR/STATIC_ROOT/MEDIA_ROOT/CACHE_DIR` | `django/{logs,staticfiles,media,data/cache}` | compose 与裸机共用 |
+| `AXES_FAILURE_LIMIT` / `AXES_COOLOFF_MINUTES` | `5` / `60` | 登录失败锁定阈值与冷却分钟数 |
 | `WHEEL_DIR` | `wheelhouse` | `wheel:download` 输出目录，也是离线安装来源 |
 | `WHEEL_PLATFORM` | `manylinux2014_x86_64` | 目标平台；`native` 表示按构建机当前平台 |
 | `WHEEL_PYTHON` / `WHEEL_ABI` | `3.12` / `cp312` | 跨平台下载的目标版本 |
