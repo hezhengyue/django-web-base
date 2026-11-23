@@ -176,20 +176,25 @@ class MediaDownloadTest(TestCase):
 
 
 class ContractCheckTest(SimpleTestCase):
-    """接入契约检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
+    """接入契约 v2 检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
 
     SETTINGS = """\
 SECRET_KEY = env('SECRET_KEY', default='')
 LOGIN_URL = '/admin/login/'
+AUTH_USER_MODEL = 'core.User'
 INSTALLED_APPS = [
+    'simpleui',
     'django.contrib.admin',
     'django.contrib.auth',
     'axes',
     'auditlog',
+    'jobs',
+    'import_export',
 ]
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
+    'common.middleware.real_ip.RealIPMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'auditlog.middleware.AuditlogMiddleware',
     'axes.middleware.AxesMiddleware',
@@ -206,6 +211,27 @@ import os
 from django.core.wsgi import get_wsgi_application
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
 application = get_wsgi_application()
+"""
+
+    URLS = """\
+from django.contrib.admin.views.decorators import staff_member_required
+from django.db import connection
+
+def health_check(request):
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT 1')
+
+@staff_member_required
+def media_download(request, path):
+    return None
+"""
+
+    MODELS = """\
+from django.db import models
+from django.contrib.auth.models import AbstractUser
+
+class User(AbstractUser):
+    pass
 """
 
     @classmethod
@@ -225,21 +251,27 @@ application = get_wsgi_application()
     def repo_root(self):
         return Path(__file__).resolve().parent.parent.parent
 
-    def make_project(self, settings_text=None, tier=2, notes='', allowlist=None):
+    def make_project(self, settings_text=None, tier=2, notes='', boundaries=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        (root / 'django' / 'config').mkdir(parents=True)
-        (root / 'django' / 'core').mkdir(parents=True)
+        for folder in ('django/config', 'django/core', 'django/common', 'django/jobs/migrations'):
+            (root / folder).mkdir(parents=True, exist_ok=True)
+        (root / 'django' / 'manage.py').write_text('# manage\n', encoding='utf-8')
         (root / 'django' / 'config' / 'settings.py').write_text(
             settings_text if settings_text is not None else self.SETTINGS,
             encoding='utf-8',
         )
         (root / 'django' / 'config' / 'wsgi.py').write_text(self.WSGI, encoding='utf-8')
+        (root / 'django' / 'config' / 'urls.py').write_text(self.URLS, encoding='utf-8')
+        (root / 'django' / 'core' / 'models.py').write_text(self.MODELS, encoding='utf-8')
+        (root / 'django' / 'jobs' / 'migrations' / '0001_initial.py').write_text(
+            '# initial\n', encoding='utf-8'
+        )
         marker = {
-            'contract': 'v1', 'tier': tier, 'project': 'fixture',
+            'contract': 'v2', 'tier': tier, 'project': 'fixture',
             'role': 'test', 'notes': notes,
-            'raw_sql_allowlist': allowlist or [],
+            'external_boundaries': boundaries or [],
         }
         (root / '.contract.json').write_text(json.dumps(marker), encoding='utf-8')
         return root
@@ -260,60 +292,104 @@ application = get_wsgi_application()
         self.assertEqual(report.fails, [])
         self.assertEqual(report.warns, [])
 
+    def _tier3_project(self, **kwargs):
+        """tier 3 夹具：先放一个合法的 system/ 边界，避免边界项本身产生 WARN。"""
+        root = self.make_project(tier=3, **kwargs)
+        system_dir = root / 'system'
+        system_dir.mkdir()
+        (system_dir / 'hook.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+        self.write_marker(root, external_boundaries=[{
+            'path': 'system/hook.sh', 'privilege': 'root',
+            'reason': 'sudo 特权', 'interface': 'stdin/stdout',
+        }])
+        return root
+
     def test_tier1_stays_hard_in_tier3_project(self):
-        root = self.make_project(
+        root = self._tier3_project(
             settings_text=self.SETTINGS.replace("    'axes',\n", ''),
-            tier=3,
-            notes='承载模式：业务数据由自建库管理',
+            notes='承载模式：特权脚本放在 system/',
         )
         report = self.checker.check_project(root)
         self.assertIn('axes_app', self.codes_at(report, 'FAIL'))
-        self.assertNotIn('tier3_notes', self.codes_at(report, 'WARN'))
+        self.assertNotIn('external_boundaries', self.codes_at(report, 'WARN'))
 
-    def test_secret_key_literal_is_rejected(self):
+    def test_auth_user_model_required(self):
         root = self.make_project(
-            settings_text=self.SETTINGS.replace(
-                "SECRET_KEY = env('SECRET_KEY', default='')",
-                "SECRET_KEY = 'django-insecure-fixed'",
-            )
+            settings_text=self.SETTINGS.replace("AUTH_USER_MODEL = 'core.User'\n", '')
         )
-        report = self.checker.check_project(root)
-        self.assertIn('secret_key_literal', self.codes_at(report, 'FAIL'))
+        self.assertIn(
+            'auth_user_model',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
 
-    def test_contract_version_mismatch_is_rejected(self):
-        root = self.make_project()
-        self.write_marker(root, contract='v0')
-        report = self.checker.check_project(root)
-        self.assertIn('contract_marker', self.codes_at(report, 'FAIL'))
+    def test_middleware_order_enforced(self):
+        # Axes 不在最后 → middleware_order FAIL
+        broken = self.SETTINGS.replace(
+            "    'auditlog.middleware.AuditlogMiddleware',\n"
+            "    'axes.middleware.AxesMiddleware',\n",
+            "    'axes.middleware.AxesMiddleware',\n"
+            "    'auditlog.middleware.AuditlogMiddleware',\n",
+        )
+        root = self.make_project(settings_text=broken)
+        self.assertIn(
+            'middleware_order',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
 
-    def test_raw_sql_allowlist_suppresses_warning(self):
+    def test_csrf_bypass_is_rejected(self):
         root = self.make_project()
+        (root / 'django' / 'core' / 'evil.py').write_text(
+            "class V:\n"
+            "    def __init__(self, request):\n"
+            "        request._dont_enforce_csrf_checks = True\n",
+            encoding='utf-8',
+        )
+        self.assertIn(
+            'no_csrf_bypass',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
+    def test_csrf_exempt_warns(self):
+        root = self.make_project()
+        (root / 'django' / 'core' / 'views.py').write_text(
+            "from django.views.decorators.csrf import csrf_exempt\n"
+            "@csrf_exempt\ndef view(request):\n    pass\n",
+            encoding='utf-8',
+        )
+        self.assertIn(
+            'csrf_exempt_usage',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+
+    def test_raw_sql_is_fail_and_test_strings_not_misreported(self):
+        root = self.make_project()
+        # 测试文件里的字符串常量不应被当成真实调用
+        (root / 'django' / 'core' / 'tests.py').write_text(
+            "SNIPPET = \"sqlite3.connect('x.db'); cursor.execute('DROP TABLE')\"\n",
+            encoding='utf-8',
+        )
+        self.assertNotIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
         (root / 'django' / 'core' / 'adapter.py').write_text(
             "import sqlite3\nsqlite3.connect('legacy.db')\n", encoding='utf-8'
         )
         self.assertIn(
-            'raw_sql_scope',
-            self.codes_at(self.checker.check_project(root), 'WARN'),
-        )
-        self.write_marker(root, raw_sql_allowlist=['django/core/adapter.py'])
-        self.assertNotIn(
-            'raw_sql_scope',
-            self.codes_at(self.checker.check_project(root), 'WARN'),
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
         )
 
-    def test_pragma_connection_setup_is_not_raw_sql(self):
+    def test_pragma_and_health_select_are_exempt(self):
         root = self.make_project()
-        target = root / 'django' / 'common'
-        target.mkdir()
-        (target / 'apps.py').write_text(
+        (root / 'django' / 'common' / 'apps.py').write_text(
             "with connection.cursor() as cursor:\n"
-            "    cursor.execute('PRAGMA journal_mode=WAL')\n"
-            "    cursor.execute('PRAGMA busy_timeout=20000')\n",
+            "    cursor.execute('PRAGMA journal_mode=WAL')\n",
             encoding='utf-8',
         )
         self.assertNotIn(
-            'raw_sql_scope',
-            self.codes_at(self.checker.check_project(root), 'WARN'),
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
         )
 
     def test_virtualenv_is_not_scanned(self):
@@ -324,31 +400,142 @@ application = get_wsgi_application()
             "import sqlite3\nsqlite3.connect('third-party.db')\n", encoding='utf-8'
         )
         self.assertEqual(self.checker.check_project(root).warns, [])
+        self.assertEqual(self.checker.check_project(root).fails, [])
+
+    def test_external_boundaries_validation(self):
+        # 登记在 django/ 内 + 缺字段 → WARN
+        bad = [{
+            'path': 'django/core/views.py', 'privilege': 'root',
+            'reason': '', 'interface': 'stdin',
+        }]
+        root = self.make_project(tier=3, notes='承载模式', boundaries=bad)
+        self.assertIn(
+            'external_boundaries',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+        # 合法登记（system/ 下真实存在的文件）→ 无 WARN
+        system_dir = root / 'system'
+        system_dir.mkdir()
+        script = system_dir / 'auth_hook.sh'
+        script.write_text('#!/bin/sh\n', encoding='utf-8')
+        good = [{
+            'path': 'system/auth_hook.sh', 'privilege': 'root',
+            'reason': 'sudo 特权', 'interface': 'stdin/stdout',
+        }]
+        self.write_marker(root, external_boundaries=good)
+        self.assertNotIn(
+            'external_boundaries',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
 
     def test_tier3_requires_notes(self):
-        root = self.make_project(tier=3)
+        root = self._tier3_project()
         self.assertIn(
-            'tier3_notes',
+            'external_boundaries',
             self.codes_at(self.checker.check_project(root), 'WARN'),
         )
         self.write_marker(root, notes='业务数据由自建库管理，审计走双轨')
         self.assertNotIn(
-            'tier3_notes',
+            'external_boundaries',
             self.codes_at(self.checker.check_project(root), 'WARN'),
         )
+
+    def test_secret_key_literal_is_rejected(self):
+        root = self.make_project(
+            settings_text=self.SETTINGS.replace(
+                "SECRET_KEY = env('SECRET_KEY', default='')",
+                "SECRET_KEY = 'django-insecure-fixed'",
+            )
+        )
+        self.assertIn('secret_key_literal', self.codes_at(self.checker.check_project(root), 'FAIL'))
+
+    def test_contract_version_mismatch_is_rejected(self):
+        root = self.make_project()
+        self.write_marker(root, contract='v1')
+        self.assertIn('contract_marker', self.codes_at(self.checker.check_project(root), 'FAIL'))
 
     def test_json_report_shape(self):
         report = self.checker.check_project(self.make_project())
         data = self.checker.build_json(report)
-        self.assertEqual(data['contract'], 'v1')
+        self.assertEqual(data['contract'], 'v2')
         self.assertEqual(data['summary']['FAIL'], 0)
         self.assertIsInstance(data['findings'], list)
 
     def test_strict_mode_fails_on_warning(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'legacy.py').write_text(
-            "import pymysql\npymysql.connect(host='db')\n", encoding='utf-8'
+        (root / 'django' / 'core' / 'views.py').write_text(
+            "from django.views.decorators.csrf import csrf_exempt\n@csrf_exempt\ndef v(): pass\n",
+            encoding='utf-8',
         )
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.checker.main([str(root)]), 0)
             self.assertEqual(self.checker.main([str(root), '--strict']), 1)
+
+
+class RealIPMiddlewareTest(SimpleTestCase):
+    """裸机 + 本机反代：只信来自回环地址的转发头。"""
+
+    def _request(self, remote_addr, forwarded=None):
+        request = RequestFactory().get('/')
+        request.META['REMOTE_ADDR'] = remote_addr
+        if forwarded:
+            request.META['HTTP_X_FORWARDED_FOR'] = forwarded
+        return request
+
+    def test_local_proxy_header_is_honoured(self):
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
+            request = self._request('127.0.0.1', '203.0.113.7, 10.0.0.1')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '203.0.113.7')
+            self.assertNotIn('HTTP_X_FORWARDED_FOR', request.META)
+
+    def test_direct_client_header_is_stripped(self):
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
+            request = self._request('198.51.100.9', '203.0.113.7')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '198.51.100.9')
+
+    def test_no_proxy_setting_strips_headers(self):
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=False):
+            request = self._request('127.0.0.1', '203.0.113.7')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '127.0.0.1')
+
+    def test_malformed_forwarded_for_falls_back_to_remote_addr(self):
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
+            request = self._request('127.0.0.1', 'not-an-ip, 203.0.113.7')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '203.0.113.7')
+
+            request = self._request('127.0.0.1', 'not-an-ip')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '127.0.0.1')
+
+
+class AxesLockoutResponseTest(SimpleTestCase):
+    """锁定响应：API 路径/JSON 请求返回 JSON，admin 表单返回 HTML。"""
+
+    def test_api_returns_json(self):
+        from common.utils.axes import axes_lockout_response
+
+        request = RequestFactory().post('/api/login/', HTTP_ACCEPT='application/json')
+        response = axes_lockout_response(request)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn(b'"ok": false', response.content)
+        self.assertIn(b'60', response.content)
+
+    def test_admin_returns_html(self):
+        from common.utils.axes import axes_lockout_response
+
+        request = RequestFactory().post('/admin/login/')
+        response = axes_lockout_response(request)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn(b'\xe7\x99\xbb\xe5\xbd\x95', response.content)  # 登录

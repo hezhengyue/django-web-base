@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # scripts/contract_check.py
-"""接入契约静态检查器（CONTRACT.md 的机器可读形式）。
+"""接入契约 v2 的机器可读检查器（CONTRACT.md 的判定实现）。
 
 只用标准库 + AST 读源码，绝不 import Django settings：
-  - 不触发 settings import 阶段的目录创建 / 环境变量校验
+  - 不触发 import 阶段的目录创建 / 环境变量校验
   - 目标机未装齐 Django 依赖时也能检查
+  - 用 AST 而非正则判定裸 SQL / CSRF 绕过，避免测试字符串与注释误报
 
 退出码：0 = 合规（可带 WARN），1 = 有 FAIL，或 --strict 下有 WARN。
 """
@@ -13,39 +14,36 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-CONTRACT_VERSION = "v1"
+CONTRACT_VERSION = "v2"
 VALID_TIERS = (1, 2, 3)
 
 TIER_TITLES = {
-    1: "第 1 层 强制统一",
-    2: "第 2 层 红利",
-    3: "第 3 层 例外",
+    1: "第 1 层 底座强制统一",
+    2: "第 2 层 底座可选能力",
+    3: "第 3 层 外部系统边界",
 }
 
-CONNECT_RE = re.compile(
-    r"\b(?:sqlite3|pymysql|psycopg2|psycopg|mysql\.connector)\.connect\s*\("
-)
-CURSOR_EXECUTE_RE = re.compile(r"\bcursor\.execute\s*\(")
-# PRAGMA 是连接初始化参数（如 WAL / busy_timeout），不是业务数据访问，不计入裸 SQL
-PRAGMA_EXEC_RE = re.compile(
-    r"\bcursor\.execute\(\s*['\"]PRAGMA\b[^'\"]*['\"]\s*\)", re.IGNORECASE
-)
+# 不做业务扫描的目录：虚拟环境、依赖包、构建产物、迁移记录、便携运行时、运行期数据
 IGNORED_DIRS = {
     "__pycache__", "site-packages", "dist-packages", "node_modules",
     "build", "dist", ".git", "migrations",
+    # 便携运行时（源码开发在 runtime/，交付包平铺在 python/）
+    "runtime", "python",
+    # 离线依赖与运行期数据目录，不属于源码
+    "vendor", "data", "staticfiles", "media", "logs",
 }
 
+CONNECT_MODULES = {
+    "sqlite3", "pymysql", "psycopg2", "psycopg", "mysql.connector",
+}
 
-def is_ignored_path(rel: str) -> bool:
-    parts = Path(rel).parts
-    if any(p in IGNORED_DIRS for p in parts):
-        return True
-    return any(p.startswith(".venv") or p == "venv" for p in parts)
+REAL_IP = "common.middleware.real_ip.RealIPMiddleware"
+AUDITLOG_MW = "auditlog.middleware.AuditlogMiddleware"
+AXES_MW = "axes.middleware.AxesMiddleware"
 
 
 @dataclass(frozen=True)
@@ -97,6 +95,45 @@ class Report:
         return "COMPLIANT"
 
 
+# --------------------------------------------------------------------------
+# 布局探测：区分「模板子目录布局」与「项目根即 Django 根」的存量项目
+# --------------------------------------------------------------------------
+LAYOUT_DJANGO_DIR = "django-dir"
+LAYOUT_FLAT = "flat"
+
+
+def detect_layout(root: Path) -> tuple[Path, str]:
+    """返回 (源码根, 布局名)。
+
+    只认显式标志，不做模糊猜测：
+      - root/django/manage.py 存在 -> 子目录布局（模板默认）
+      - root/manage.py 存在         -> 根布局（存量项目）
+      - 都不存在                    -> 回落到 django/ 子目录，保持原有 FAIL 行为
+    """
+    if (root / "django" / "manage.py").exists():
+        return root / "django", LAYOUT_DJANGO_DIR
+    if (root / "manage.py").exists():
+        return root, LAYOUT_FLAT
+    return root / "django", LAYOUT_DJANGO_DIR
+
+
+def django_code_prefixes(root: Path) -> set[str]:
+    """外部边界不得落在这些位置：它们属于 Django 进程自己的代码。"""
+    src_root, layout = detect_layout(root)
+    if layout == LAYOUT_DJANGO_DIR:
+        return {"django"}
+    prefixes = {"manage.py", "config", "common"}
+    for entry in src_root.iterdir():
+        if entry.is_dir() and (
+            (entry / "apps.py").exists() or (entry / "models.py").exists()
+        ):
+            prefixes.add(entry.name)
+    return prefixes
+
+
+# --------------------------------------------------------------------------
+# 基础读取 / AST
+# --------------------------------------------------------------------------
 def read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
@@ -114,35 +151,41 @@ def parse_python(path: Path) -> tuple[ast.Module | None, str | None]:
         return None, text
 
 
-def list_values(tree: ast.Module | None, name: str) -> set[str] | None:
-    """取模块级 NAME = [...] / NAME += [...] 中的字符串常量。"""
+def list_sequence(tree: ast.Module | None, name: str) -> list[str] | None:
+    """按源码顺序收集模块级 NAME = [...] / NAME += [...] 中的字符串常量。
+
+    顺序有语义：校验中间件先后、simpleui 必须排在 admin 之前。
+    返回 None 表示该变量没有模块级赋值；空列表表示有赋值但无字符串元素。
+    """
     if tree is None:
         return None
-    found: set[str] | None = None
+    found: list[str] | None = None
 
-    def merge(values: set[str]) -> None:
+    def absorb(value: ast.AST) -> None:
         nonlocal found
-        found = values if found is None else found | values
-
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            continue
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            targets = [node.target]
-        else:
-            targets = [node.target]
-        if not any(isinstance(t, ast.Name) and t.id == name for t in targets):
-            continue
-        value = node.value
         if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-            merge({
+            strings = [
                 elt.value for elt in value.elts
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            })
+            ]
         elif isinstance(value, ast.Constant) and isinstance(value.value, str):
-            merge({value.value})
+            strings = [value.value]
+        else:
+            return
+        if found is None:
+            found = []
+        found.extend(strings)
+
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                absorb(node.value)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == name:
+                absorb(node.value)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == name:
+                absorb(node.value)
     return found
 
 
@@ -160,10 +203,196 @@ def assignment_node(tree: ast.Module | None, name: str) -> ast.AST | None:
     return None
 
 
-def has_name_in_source(tree: ast.Module | None, name: str) -> bool:
+def dotted_name(node: ast.AST) -> str:
+    """把 Name / Attribute 链还原成点分字符串，失败返回空串。"""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = dotted_name(node.value)
+        return f"{base}.{node.attr}" if base else ""
+    return ""
+
+
+def iter_python_files(root: Path) -> list[tuple[str, Path, ast.Module]]:
+    """遍历源码根下可扫描的 .py（项目根相对路径, 绝对路径, AST）。"""
+    src_root, _layout = detect_layout(root)
+    if not src_root.is_dir():
+        return []
+    files: list[tuple[str, Path, ast.Module]] = []
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        parts = Path(rel).parts
+        if any(p in IGNORED_DIRS for p in parts):
+            continue
+        if any(p.startswith(".venv") or p == "venv" for p in parts):
+            continue
+        tree, _ = parse_python(path)
+        if tree is not None:
+            files.append((rel, path, tree))
+    return files
+
+
+def is_test_file(rel: str) -> bool:
+    name = Path(rel).name
+    return name == "tests.py" or name.startswith("test_") or name.endswith("_test.py")
+
+
+# --------------------------------------------------------------------------
+# 专用 AST 扫描
+# --------------------------------------------------------------------------
+def scan_raw_sql(root: Path) -> list[str]:
+    """AST 判定 django/ 内的数据库连接/执行调用。
+
+    命中规则：
+      - <sqlite3|pymysql|psycopg2|psycopg|mysql.connector>.connect(...)
+      - 任意 *.execute(...)，除以下内置豁免：
+          * 第一个参数为以 PRAGMA 开头的字符串字面量（连接初始化）
+          * 源码根 config/urls.py 中参数为 'SELECT 1' 的健康检查
+    测试文件里的字符串常量与注释不会被当成 Call，因此不再误报。
+    """
+    src_root, _layout = detect_layout(root)
+    health_rel = (src_root / "config" / "urls.py").relative_to(root).as_posix()
+    hits: list[str] = []
+    for rel, _path, tree in iter_python_files(root):
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            full = dotted_name(node.func)
+            head, _, tail = full.rpartition(".")
+            if tail == "connect" and head in CONNECT_MODULES:
+                hits.append(f"{rel}:{node.lineno} ({full}())")
+                continue
+            if node.func.attr != "execute":
+                continue
+            first = node.args[0] if node.args else None
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                sql = first.value.strip()
+                if sql.upper().startswith("PRAGMA "):
+                    continue
+                if rel == health_rel and sql == "SELECT 1":
+                    continue
+            hits.append(f"{rel}:{node.lineno} (execute)")
+    return sorted(set(hits))
+
+
+def scan_csrf_bypass(root: Path) -> list[str]:
+    """查找给 _dont_enforce_csrf_checks 属性赋值的位置（第 1 层 FAIL）。"""
+    hits: list[str] = []
+    for rel, _path, tree in iter_python_files(root):
+        for node in ast.walk(tree):
+            targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr == "_dont_enforce_csrf_checks":
+                    hits.append(f"{rel}:{node.lineno}")
+    return sorted(set(hits))
+
+
+def scan_csrf_exempt(root: Path) -> list[str]:
+    """查找非测试文件里的 csrf_exempt 装饰器/调用（第 2 层 WARN）。"""
+    hits: list[str] = []
+    for rel, _path, tree in iter_python_files(root):
+        if is_test_file(rel):
+            continue
+        for node in ast.walk(tree):
+            is_exempt = (
+                (isinstance(node, ast.Name) and node.id == "csrf_exempt")
+                or (isinstance(node, ast.Attribute) and node.attr == "csrf_exempt")
+            )
+            if is_exempt:
+                hits.append(f"{rel}:{node.lineno}")
+    return sorted(set(hits))
+
+
+def has_orm_models(root: Path) -> bool:
+    src_root, _layout = detect_layout(root)
+    tree, _ = parse_python(src_root / "core" / "models.py")
     if tree is None:
         return False
-    return any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(tree))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for base in node.bases:
+            name = dotted_name(base)
+            if name == "AbstractUser" or name.endswith(".Model"):
+                return True
+    return False
+
+
+def check_urls_security(root: Path) -> bool:
+    """urls.py 必须同时含 SELECT 1 健康检查与 staff_member_required 媒体视图。"""
+    src_root, _layout = detect_layout(root)
+    tree, _ = parse_python(src_root / "config" / "urls.py")
+    if tree is None:
+        return False
+    has_select = any(
+        isinstance(n, ast.Constant) and isinstance(n.value, str) and "SELECT 1" in n.value
+        for n in ast.walk(tree)
+    )
+    has_staff = any(
+        (isinstance(n, ast.Name) and n.id == "staff_member_required")
+        or (isinstance(n, ast.Attribute) and n.attr == "staff_member_required")
+        for n in ast.walk(tree)
+    )
+    return has_select and has_staff
+
+
+def check_auth_user_model(settings_tree: ast.Module | None) -> bool:
+    node = assignment_node(settings_tree, "AUTH_USER_MODEL")
+    return (
+        isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value == "core.User"
+    )
+
+
+def check_middleware_order(middleware_seq: list[str] | None) -> bool:
+    seq = middleware_seq or []
+    try:
+        real_ip_at = seq.index(REAL_IP)
+        auditlog_at = seq.index(AUDITLOG_MW)
+        axes_at = seq.index(AXES_MW)
+    except ValueError:
+        return False
+    return real_ip_at < auditlog_at and real_ip_at < axes_at and axes_at == len(seq) - 1
+
+
+def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
+    """返回第 3 层 WARN 列表；非 tier 3 项目也校验已登记条目的合法性。"""
+    problems: list[str] = []
+    entries = marker.get("external_boundaries", [])
+    if not isinstance(entries, list):
+        return ["external_boundaries 必须是数组"]
+
+    required = ("path", "privilege", "reason", "interface")
+    code_prefixes = django_code_prefixes(root)
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            problems.append(f"external_boundaries[{idx}] 必须是对象")
+            continue
+        for field in required:
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                problems.append(f"external_boundaries[{idx}].{field} 缺失或为空")
+        path = item.get("path")
+        if isinstance(path, str) and path.strip():
+            normalized = path.replace("\\", "/").lstrip("/")
+            head = Path(normalized).parts[0] if normalized else ""
+            if head in code_prefixes:
+                problems.append(
+                    f"external_boundaries[{idx}].path 不得落在 Django 代码目录内：{path}"
+                )
+            if not (root / path).exists():
+                problems.append(f"external_boundaries[{idx}].path 不存在：{path}")
+
+    if tier == 3:
+        if not entries:
+            problems.append("tier 3 必须登记 external_boundaries")
+        if not str(marker.get("notes") or "").strip():
+            problems.append("tier 3 必须填写 notes（设计决策与技术债）")
+    return problems
 
 
 def load_marker(root: Path) -> tuple[dict, str | None]:
@@ -187,47 +416,38 @@ def load_marker(root: Path) -> tuple[dict, str | None]:
     return data, None
 
 
-def scan_raw_sql(root: Path, allowlist: set[str]) -> list[str]:
-    django_dir = root / "django"
-    if not django_dir.is_dir():
-        return []
-    hits: list[str] = []
-    for path in django_dir.rglob("*.py"):
-        rel = path.relative_to(root).as_posix()
-        if rel in allowlist or is_ignored_path(rel):
-            continue
-        text = read_text(path)
-        if not text:
-            continue
-        cleaned = PRAGMA_EXEC_RE.sub("", text)
-        if CONNECT_RE.search(cleaned) or CURSOR_EXECUTE_RE.search(cleaned):
-            hits.append(rel)
-    return sorted(hits)
-
-
+# --------------------------------------------------------------------------
+# 主检查
+# --------------------------------------------------------------------------
 def check_project(root: Path) -> Report:
     root = Path(root).resolve()
     marker, marker_error = load_marker(root)
     tier = marker.get("tier") if marker.get("tier") in VALID_TIERS else 2
     report = Report(root, marker, tier)
 
-    settings_path = root / "django" / "config" / "settings.py"
+    src_root, _layout = detect_layout(root)
+    settings_path = src_root / "config" / "settings.py"
     settings_tree, settings_source = parse_python(settings_path)
-    apps = list_values(settings_tree, "INSTALLED_APPS") or set()
-    middleware = list_values(settings_tree, "MIDDLEWARE") or set()
-    backends = list_values(settings_tree, "AUTHENTICATION_BACKENDS") or set()
+    apps = list_sequence(settings_tree, "INSTALLED_APPS") or []
+    middleware = list_sequence(settings_tree, "MIDDLEWARE") or []
+    backends = list_sequence(settings_tree, "AUTHENTICATION_BACKENDS") or []
 
-    # ---------------- 第 1 层：强制统一 ----------------
-    wsgi_path = root / "django" / "config" / "wsgi.py"
-    wsgi_tree, wsgi_source = parse_python(wsgi_path)
-    wsgi_assign = assignment_node(wsgi_tree, "application") if wsgi_tree else None
-    wsgi_ok = (
-        wsgi_tree is not None
-        and wsgi_assign is not None
-        and "get_wsgi_application" in (wsgi_source or "")
-    )
+    # ================= 第 1 层：底座强制统一 =================
+    required_layout = ["manage.py", "config", "core", "common"]
+    missing_layout = [p for p in required_layout if not (src_root / p).exists()]
+    layout_prefix = "" if src_root == root else f"{src_root.relative_to(root).as_posix()}/"
     report.check(
-        wsgi_ok, "FAIL", 1, "entry_wsgi",
+        not missing_layout, "FAIL", 1, "layout_django_dir",
+        "保留标准 django/ 目录结构（manage.py / config / core / common）",
+        "缺失或改名：" + ", ".join(layout_prefix + p for p in missing_layout),
+    )
+
+    wsgi_tree, wsgi_source = parse_python(src_root / "config" / "wsgi.py")
+    wsgi_node = assignment_node(wsgi_tree, "application") if wsgi_tree else None
+    report.check(
+        wsgi_tree is not None and wsgi_node is not None
+        and "get_wsgi_application" in (wsgi_source or ""),
+        "FAIL", 1, "entry_wsgi",
         "统一入口 django/config/wsgi.py 暴露 application",
         "保留模板的 config.wsgi:application，不要改用自定义 server 入口",
     )
@@ -239,41 +459,50 @@ def check_project(root: Path) -> Report:
     )
 
     report.check(
-        "django.contrib.auth" in apps, "FAIL", 1, "auth_app",
-        "INSTALLED_APPS 含 django.contrib.auth",
-        "Django Auth 必须是唯一认证体系，不要自建登录模块",
+        check_auth_user_model(settings_tree), "FAIL", 1, "auth_user_model",
+        "AUTH_USER_MODEL 显式固定为 'core.User'",
+        "业务附属账号另建业务 App 模型，不得替换 core.User",
     )
+
+    report.check("django.contrib.auth" in apps, "FAIL", 1, "auth_app",
+                 "INSTALLED_APPS 含 django.contrib.auth")
+    report.check("django.contrib.auth.middleware.AuthenticationMiddleware" in middleware,
+                 "FAIL", 1, "auth_middleware", "MIDDLEWARE 含 AuthenticationMiddleware")
+    report.check("django.contrib.admin" in apps, "FAIL", 1, "admin_app",
+                 "INSTALLED_APPS 含 django.contrib.admin")
+    report.check("auditlog" in apps, "FAIL", 1, "auditlog_app",
+                 "INSTALLED_APPS 含 auditlog")
+    report.check(AUDITLOG_MW in middleware, "FAIL", 1, "auditlog_middleware",
+                 "MIDDLEWARE 含 AuditlogMiddleware")
+    report.check("axes" in apps, "FAIL", 1, "axes_app", "INSTALLED_APPS 含 axes")
+    report.check(AXES_MW in middleware, "FAIL", 1, "axes_middleware",
+                 "MIDDLEWARE 含 AxesMiddleware")
+    report.check("axes.backends.AxesStandaloneBackend" in backends,
+                 "FAIL", 1, "axes_backend", "AUTHENTICATION_BACKENDS 含 AxesStandaloneBackend")
+    report.check(REAL_IP in middleware, "FAIL", 1, "real_ip_middleware",
+                 "MIDDLEWARE 含 RealIPMiddleware")
     report.check(
-        "django.contrib.auth.middleware.AuthenticationMiddleware" in middleware,
-        "FAIL", 1, "auth_middleware",
-        "MIDDLEWARE 含 AuthenticationMiddleware",
-    )
-    report.check(
-        "axes" in apps, "FAIL", 1, "axes_app",
-        "INSTALLED_APPS 含 axes",
-    )
-    report.check(
-        "axes.middleware.AxesMiddleware" in middleware,
-        "FAIL", 1, "axes_middleware",
-        "MIDDLEWARE 含 AxesMiddleware",
-    )
-    report.check(
-        "axes.backends.AxesStandaloneBackend" in backends,
-        "FAIL", 1, "axes_backend",
-        "AUTHENTICATION_BACKENDS 含 AxesStandaloneBackend",
+        check_middleware_order(middleware), "FAIL", 1, "middleware_order",
+        "RealIP 在 Auditlog/Axes 之前，且 AxesMiddleware 为最后一项",
+        f"当前顺序：{' → '.join(middleware) if middleware else '(空)'}",
     )
     report.check(
         {"django.middleware.security.SecurityMiddleware",
-         "django.middleware.csrf.CsrfViewMiddleware"} <= middleware,
+         "django.middleware.csrf.CsrfViewMiddleware"} <= set(middleware),
         "FAIL", 1, "security_middleware",
         "SecurityMiddleware 与 CsrfViewMiddleware 均在 MIDDLEWARE",
-        "安全中间件不得摘除",
     )
 
-    login_node = assignment_node(settings_tree, "LOGIN_URL")
+    csrf_bypass = scan_csrf_bypass(root)
     report.check(
-        login_node is not None, "FAIL", 1, "login_url",
-        "LOGIN_URL 已显式声明",
+        not csrf_bypass, "FAIL", 1, "no_csrf_bypass",
+        "django/ 内无 _dont_enforce_csrf_checks 绕过",
+        "发现位置：" + ", ".join(csrf_bypass) if csrf_bypass else "",
+    )
+
+    report.check(
+        assignment_node(settings_tree, "LOGIN_URL") is not None,
+        "FAIL", 1, "login_url", "LOGIN_URL 已显式声明",
         "settings 中显式设置 LOGIN_URL（模板为 /admin/login/）",
     )
 
@@ -286,9 +515,25 @@ def check_project(root: Path) -> Report:
     )
     report.check(
         secret_node is not None and not secret_literal, "FAIL", 1,
-        "secret_key_literal",
-        "SECRET_KEY 由环境变量提供，未硬编码 insecure 值",
-        "使用 env('SECRET_KEY')，不要提交字面量密钥",
+        "secret_key_literal", "SECRET_KEY 由环境变量提供，未硬编码 insecure 值",
+    )
+
+    report.check(
+        check_urls_security(root), "FAIL", 1, "health_and_media_urls",
+        "urls.py 含 SELECT 1 健康检查与 staff_member_required 媒体鉴权视图",
+    )
+
+    report.check(
+        has_orm_models(root) and any(src_root.glob("*/migrations/0*.py")),
+        "FAIL", 1, "orm_and_migrations",
+        "core/models.py 使用 ORM 且存在 migrations/0*.py",
+    )
+
+    raw_sql = scan_raw_sql(root)
+    report.check(
+        not raw_sql, "FAIL", 1, "no_raw_sql_in_django",
+        "django/ 内无业务裸 SQL（仅内置豁免 SELECT 1 / PRAGMA）",
+        "命中：" + ", ".join(raw_sql) if raw_sql else "",
     )
 
     report.check(
@@ -297,56 +542,35 @@ def check_project(root: Path) -> Report:
         marker_error or "",
     )
 
-    # ---------------- 第 2 层：红利（软报告） ----------------
-    report.info("django.contrib.admin" in apps, 2, "admin_app",
-                "django.contrib.admin 已启用", "新项目默认启用 admin")
-    report.info("auditlog" in apps, 2, "auditlog_app",
-                "auditlog 已启用", "新项目默认启用操作审计")
-    report.info("auditlog.middleware.AuditlogMiddleware" in middleware, 2,
-                "auditlog_middleware", "AuditlogMiddleware 已启用")
-
-    models_path = root / "django" / "core" / "models.py"
-    models_source = read_text(models_path) or ""
+    # ================= 第 2 层：底座可选能力（软报告） =================
+    report.info("jobs" in apps, 2, "jobs_app", "jobs 已启用")
+    simpleui_at = apps.index("simpleui") if "simpleui" in apps else -1
+    admin_at = apps.index("django.contrib.admin") if "django.contrib.admin" in apps else -1
     report.info(
-        "models.Model" in models_source or "AbstractUser" in models_source,
-        2, "orm_models", "core/models.py 使用 ORM 模型",
+        simpleui_at >= 0 and admin_at >= 0 and simpleui_at < admin_at,
+        2, "simpleui_app", "simpleui 已启用且排在 admin 之前",
     )
+    report.info("import_export" in apps, 2, "import_export_app", "import_export 已启用")
+    report.info("STANDALONE" in (settings_source or ""), 2, "dual_mode", "保留双模式开关")
     report.info(
-        any((root / "django").glob("*/migrations/0*.py")),
-        2, "migrations", "存在 migrations 迁移记录",
-    )
-    report.info(
-        "STANDALONE" in (settings_source or ""),
-        2, "dual_mode", "保留双模式开关",
-    )
-    report.info(
-        any(
-            p.name == "tests.py" or p.name.startswith("test_") or p.name.endswith("_test.py")
-            for p in (root / "django").rglob("*.py")
-        ),
+        any(is_test_file(rel) for rel, _path, _tree in iter_python_files(root)),
         2, "tests", "存在自动化测试",
     )
 
-    # ---------------- 第 3 层：例外（软报告） ----------------
-    allowlist = set(marker.get("raw_sql_allowlist") or [])
-    raw_sql_files = scan_raw_sql(root, allowlist)
+    csrf_exempt_hits = scan_csrf_exempt(root)
     report.check(
-        not raw_sql_files, "WARN", 3, "raw_sql_scope",
-        "裸 SQL 仅在登记的例外文件中",
-        "散落文件：" + ", ".join(raw_sql_files) + "；"
-        "收口到单一数据访问层，或写入 .contract.json 的 raw_sql_allowlist 并说明理由",
+        not csrf_exempt_hits, "WARN", 2, "csrf_exempt_usage",
+        "未使用 csrf_exempt（建议改走 CSRF_HEADER_NAME 对齐前端）",
+        "发现位置：" + ", ".join(csrf_exempt_hits) if csrf_exempt_hits else "",
     )
 
-    if tier == 3:
-        report.check(
-            bool(str(marker.get("notes") or "").strip()), "WARN", 3, "tier3_notes",
-            "tier 3 已标注设计决策与技术债",
-            "在 .contract.json 的 notes 写明数据归属、未启用的底座能力与风险",
-        )
-    else:
-        report.findings.append(
-            Finding("INFO", 3, "tier3_notes", "不适用：当前不是承载模式")
-        )
+    # ================= 第 3 层：外部系统边界（软报告） =================
+    boundary_problems = check_external_boundaries(root, marker, tier)
+    report.check(
+        not boundary_problems, "WARN", 3, "external_boundaries",
+        "外部边界登记完整",
+        "；".join(boundary_problems),
+    )
 
     return report
 
@@ -363,10 +587,9 @@ def render_text(report: Report) -> str:
             continue
         passed = sum(1 for f in items if f.level == "PASS")
         actionable = sum(1 for f in items if f.level in ("FAIL", "WARN"))
-        summary = f"{passed} PASS / {actionable} 待处理"
-        lines.append(f"[{title}]  {summary}")
+        lines.append(f"[{title}]  {passed} PASS / {actionable} 待处理")
         for finding in items:
-            lines.append(f"  {finding.level:<5} {finding.code:<22} {finding.message}")
+            lines.append(f"  {finding.level:<5} {finding.code:<24} {finding.message}")
             if finding.hint:
                 lines.append(f"          ↳ {finding.hint}")
         lines.append("")
@@ -401,7 +624,7 @@ def build_json(report: Report) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="检查 Django 项目是否符合 django-web-base 接入契约"
+        description="检查 Django 项目是否符合 django-web-base 接入契约 v2"
     )
     parser.add_argument("root", nargs="?", default=".", help="项目根目录（默认当前目录）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")

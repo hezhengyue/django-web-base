@@ -1,8 +1,8 @@
 {
-  "contract": "v1",
+  "contract": "v2",
   "tier": 2,
   "project": "django-web-base",
   "role": "reference",
-  "notes": "底座自身为第 2 层标杆：ORM、migrations、admin、auditlog、双模式与测试骨架均已启用。",
-  "raw_sql_allowlist": ["django/config/urls.py"]
+  "notes": "",
+  "external_boundaries": []
 }

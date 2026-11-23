@@ -1,6 +1,6 @@
 # django-web-base —— Django 双模式统一底座
 
-当前版本：**v1.1.0**（2026-11-23）。v1.0.0 为基础封板；本版新增运行时目录分离与离线 wheel 安装。
+当前版本：**v2.0.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口。
 
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
@@ -111,6 +111,11 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 | `STANDALONE` | `False` | 双模式总开关 |
 | `USE_HTTPS` | `not DEBUG` | 与 DEBUG 解耦；控制 Cookie Secure 与 CSRF origin。裸机命令默认按 HTTP 处理 |
 | `STANDALONE_USE_HTTPS` | `false` | 裸机前置 TLS 终止时设为 `true`，否则 `standalone:*` 会忽略 `USE_HTTPS=true` |
+| `TRUST_LOCAL_PROXY` | 跟随 `STANDALONE_USE_HTTPS` | 裸机前置本机反代时识别 `X-Forwarded-Proto` 并只从回环地址的 `X-Forwarded-For` 取真实 IP；直连保持 false |
+| `X_FRAME_OPTIONS` | `SAMEORIGIN` | 裸机无 Nginx 时 SimpleUI 的 iframe 不被拦截；默认 Django 为 DENY |
+| `CSRF_HEADER_NAME` | `HTTP_X_CSRFTOKEN` | 既有前端传 `X-CSRF-Token` 时改这里即可零改代码对齐 |
+| `SESSION_COOKIE_AGE` | `1200` | 会话时长（秒） |
+| `MAX_UPLOAD_MB` | `50` | 单次上传上限，同时作用于 `DATA_UPLOAD_MAX_MEMORY_SIZE` 与 `FILE_UPLOAD_MAX_MEMORY_SIZE` |
 | `HOSTS` | 空（自动含 localhost/127.0.0.1） | 支持 `host:port` 写法 |
 | `EMAIL_ENABLED` | `False` | 关闭时用 console 后端，启动不依赖 SMTP |
 | `STANDALONE_CACHE` | `locmem` | 裸机缓存：`locmem` / `file` |
@@ -134,7 +139,9 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 - 生产环境拦截空/`django-insecure` 的 SECRET_KEY、`ALLOWED_HOSTS=*`、默认弱口令 `Postgres1234`/`Redis1234`。
 - `job_detail` 加 `staff_member_required`；任务详情只在未结束状态轮询，避免 `location.reload()` 死循环。
-- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头，裸机剥离全部代理头；AxesMiddleware 按官方文档放在列表最后。
+- RealIPMiddleware 在 SecurityMiddleware 之后、Axes/Auditlog 之前：Docker 只信 Nginx 覆盖后的头；裸机直连剥离全部代理头，裸机 + 本机反代（`TRUST_LOCAL_PROXY=true`）仅从回环地址取 `X-Forwarded-For` 第一个合法值；AxesMiddleware 按官方文档放在列表最后。业务统一用 `common.utils.ip.get_client_ip(request)`，不要另写 `client_ip()`。
+- Axes 锁定响应由 `common.utils.axes.axes_lockout_response` 同时支持 admin HTML 与 `/api/` / JSON 请求的 403 JSON；`django/` 内禁止 `csrf_exempt` 与 `_dont_enforce_csrf_checks`（契约门禁）。
+- `django/` 内禁止业务裸 SQL（AST 判定，仅内置豁免健康检查 `SELECT 1` 与 WAL `PRAGMA`）；特权/守护脚本放 `django/` 之外并在 `.contract.json` 的 `external_boundaries` 登记。
 - UserResource 在 `before_import` 剔除全空行（django-import-export 4.4.6 没有 `SkipRow`），带隐藏空行的 Excel 不会再整批导入失败。
 - Job 与 JobLog 管理页只读：禁止新增/编辑/删除，防止构造 POST 改任务/日志状态。
 - Excel 导入新用户密码留空（或只敲空格）时自动设为不可用密码，只能由管理员重置。
@@ -143,7 +150,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ## 7. 接入契约（给派生项目）
 
-[CONTRACT.md](CONTRACT.md) 定义三层契约：**第 1 层强制统一**（Auth / Axes / WSGI 入口 / 安全中间件 / 契约登记，FAIL 即退出码 1），**第 2 层红利**（ORM / auditlog / admin / 双模式 / 测试，软报告），**第 3 层例外**（承载模式，只标注不重构，裸 SQL 需登记）。判定规则：新项目从第 2 层起步，成熟业务核心走第 3 层，第 1 层零例外。
+[CONTRACT.md](CONTRACT.md) 定义 v2 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、Admin/Auditlog/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 22 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / SimpleUI / import-export / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
 
 ```bash
 ./start.sh contract:check                  # 检查当前项目
@@ -152,4 +159,22 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh contract:check --strict         # WARN 也算失败
 ```
 
-检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `raw_sql_allowlist`；本模板已登记为 `v1 / tier 2 / reference`，健康检查的 `SELECT 1` 是唯一登记的裸 SQL 例外。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
+检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
+
+### 7.1 任务中心接口（派生项目直接复用）
+
+```bash
+JobService.create(job_type, name, payload)   # 统一创建任务
+JobService.dispatch(job)                     # Docker 走 Celery；裸机走 daemon 线程，不阻塞请求
+GET /jobs/<id>/                              # staff：进度详情，含 started_at/finished_at/updated_at
+GET /jobs/<id>/logs/?after_id=<int>          # staff：增量拉取日志，前端轮询用
+```
+
+裸机线程在 SQLite 连接上显式 `close_old_connections()`；单测可用 `JOBS_SYNC_IN_TESTS=true` 让 `dispatch` 同步执行。
+
+验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
+
+```bash
+python3 django/manage.py test core common jobs
+python3 scripts/contract_check.py . --strict   # 期望 0 FAIL / 0 WARN
+```

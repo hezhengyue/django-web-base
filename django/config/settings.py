@@ -73,6 +73,9 @@ USE_HTTPS = env.bool('USE_HTTPS', default=not DEBUG)
 # 裸机默认按无 TLS 处理：直接调用 manage.py 时也生效，避免复用 Docker .env
 # 导致 Secure Cookie / CSRF origin 在 HTTP 下失效。前置了 TLS 终止时显式开启。
 STANDALONE_USE_HTTPS = env.bool('STANDALONE_USE_HTTPS', default=False)
+# 本机反代（Waitress 前放 Nginx/Caddy 做 TLS 终止）时，默认信任其转发的头，
+# 这样 request.is_secure() 与真实 IP 都能正确工作；裸机直连保持默认剥离。
+TRUST_LOCAL_PROXY = env.bool('TRUST_LOCAL_PROXY', default=STANDALONE_USE_HTTPS)
 if STANDALONE and USE_HTTPS and not STANDALONE_USE_HTTPS:
     USE_HTTPS = False
     warnings.warn(
@@ -104,12 +107,23 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 CSRF_COOKIE_SECURE = USE_HTTPS
 SESSION_COOKIE_SECURE = USE_HTTPS
-# 裸机直连时 REMOTE_ADDR 就是真实 IP，绝不读取 X-Forwarded-For
-SECURE_PROXY_SSL_HEADER = None if STANDALONE else ('HTTP_X_FORWARDED_PROTO', 'https')
+# Django 默认 X_FRAME_OPTIONS=DENY，裸机没有 Nginx 时 SimpleUI 的菜单 iframe 会被拦截。
+# 默认 SAMEORIGIN 兼顾安全与后台可用；个别业务页需要更严策略时在视图/中间件单独覆盖。
+X_FRAME_OPTIONS = env('X_FRAME_OPTIONS', default='SAMEORIGIN')
+# 派生项目若已有前端传 X-CSRF-Token，改这里即可零改代码对齐（用 HEADER_ 前缀）。
+CSRF_HEADER_NAME = env('CSRF_HEADER_NAME', default='HTTP_X_CSRFTOKEN')
+# Docker(Nginx) 或裸机 + 本机反代时信任 X-Forwarded-Proto；
+# 裸机直连不信任任何代理头，避免伪造 https 标记与 IP。
+SECURE_PROXY_SSL_HEADER = (
+    ('HTTP_X_FORWARDED_PROTO', 'https')
+    if (not STANDALONE or TRUST_LOCAL_PROXY)
+    else None
+)
 
 # 真实 IP 解析策略：
 #   Docker：Nginx 覆盖 X-Forwarded-For 为单个 $remote_addr，链中没有代理条目 → proxy_count=0
-#   裸机  ：只信 REMOTE_ADDR
+#   裸机  ：RealIPMiddleware 在 TRUST_LOCAL_PROXY 时从本机反代头解析并写回 REMOTE_ADDR，
+#           其余情况只信 REMOTE_ADDR，因此这里始终按 REMOTE_ADDR 读取归一化结果。
 IPWARE_HEADER_ORDER = ('REMOTE_ADDR',) if STANDALONE else ('HTTP_X_FORWARDED_FOR', 'REMOTE_ADDR')
 IPWARE_PROXY_COUNT = 0
 AXES_IPWARE_META_PRECEDENCE_ORDER = list(IPWARE_HEADER_ORDER)
@@ -274,7 +288,7 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TIME_LIMIT = 300
-SESSION_COOKIE_AGE = 1200
+SESSION_COOKIE_AGE = env.int('SESSION_COOKIE_AGE', default=1200)
 
 
 # ===================== 🔐 密码校验 & Axes 防爆破 =====================
@@ -300,6 +314,8 @@ AXES_ENABLE_ADMIN = True
 AXES_HTTP_RESPONSE_CODE = 403
 AXES_CACHE = 'default'
 AXES_IPWARE_PROXY_COUNT = IPWARE_PROXY_COUNT
+# 锁定响应同时兼容 admin 表单登录与前端 JSON API（见 common/utils/axes.py）
+AXES_LOCKOUT_CALLABLE = 'common.utils.axes.axes_lockout_response'
 IMPORT_EXPORT_USE_TRANSACTIONS = True
 IMPORT_EXPORT_SKIP_ADMIN_CONFIRM = False
 
@@ -324,8 +340,9 @@ STORAGES = {
 for _p in (STATIC_ROOT, MEDIA_ROOT, BASE_DIR / 'static'):
     _ensure_dir(_p, str(_p))
 
-DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024
-FILE_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024
+MAX_UPLOAD_MB = env.int('MAX_UPLOAD_MB', default=50)
+DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_MB * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_MB * 1024 * 1024
 
 
 # ===================== 📝 日志 =====================
