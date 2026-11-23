@@ -1,6 +1,6 @@
 # django-web-base —— Django 双模式统一底座
 
-当前版本：**v2.2.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计；v2.2 修复审计事务/改密/M2M/日期边界与只追加绕过等硬 Bug，Nginx 升至 1.31.9 修复 HTTP/2 RCE，契约收紧 ORM raw/extra 与审计直写门禁。
+当前版本：**v2.3.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计；v2.2 修复审计事务/改密/M2M/日期边界与只追加绕过等硬 Bug，Nginx 升至 1.31.9 修复 HTTP/2 RCE，契约收紧 ORM raw/extra 与审计直写门禁；v2.3 修正 raw/extra 误报并补齐 RawSQL 属性链与审计链式删除检测，清理冗余索引与审计模块细节。
 
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
@@ -151,7 +151,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ## 7. 接入契约（给派生项目）
 
-[CONTRACT.md](CONTRACT.md) 定义 v2.2 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 24 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
+[CONTRACT.md](CONTRACT.md) 定义 v2.3 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 24 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
 
 ```bash
 ./start.sh contract:check                  # 检查当前项目
@@ -160,7 +160,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh contract:check --strict         # WARN 也算失败
 ```
 
-检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2.2 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
+检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2.3 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
 
 ### 7.1 任务中心接口（派生项目直接复用）
 

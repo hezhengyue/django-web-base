@@ -38,12 +38,16 @@ class AuditModelAdmin(admin.ModelAdmin):
 
         module = self._module_name()
         action = 'update' if change else 'create'
-        audit_log(
-            request=request, action=action, module=module, instance=obj,
-            changes=model_to_changes(old_obj, obj, changed, self.audit_exclude_fields),
-            message=f'{action} {self.model._meta.verbose_name}',
-            extra={'admin': True},
-        )
+        changes = model_to_changes(old_obj, obj, changed, self.audit_exclude_fields)
+        # 纯改 M2M / 纯改权限标量时没有标量 diff，空 update 由 save_related
+        # 或下面的 permission_change 记录，不必再写一条 changes={} 的日志。
+        if not (change and not changes):
+            audit_log(
+                request=request, action=action, module=module, instance=obj,
+                changes=changes,
+                message=f'{action} {self.model._meta.verbose_name}',
+                extra={'admin': True},
+            )
         # 密码变更由 audit.signals 的 pre_save 统一捕获（含自助改密/代码改密），
         # 此处不再用 form.changed_data——UserAdmin 的 password 是只读哈希框，永远不进 changed_data。
         if not change:
@@ -59,8 +63,8 @@ class AuditModelAdmin(admin.ModelAdmin):
     def save_related(self, request, form, formsets, change):
         """M2M 在 save_related 阶段才落库，前后对比 pks 记录真实增删。"""
         super().save_related(request, form, formsets, change)
-        if not change:
-            return
+        # 新建对象勾选 M2M 时 old_pks_map 为空，有勾选自然记 added；
+        # 没有勾选时 delta 为空，不会多写日志，因此无需跳过 change=False。
         obj = form.instance
         old_pks_map = getattr(request, '_audit_m2m_old_pks', {})
         m2m_fields = [f.name for f in self.model._meta.many_to_many]

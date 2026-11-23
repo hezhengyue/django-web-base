@@ -80,9 +80,12 @@ class AuditLog(models.Model):
         verbose_name='操作人',
     )
     actor_name = models.CharField(max_length=150, blank=True, default='', db_index=True, verbose_name='操作人快照')
-    action = models.CharField(max_length=50, db_index=True, verbose_name='动作')
-    module = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='模块')
-    object_type = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='对象类型')
+    # action / module / object_type 已分别被 (action, created_at)、
+    # (module, created_at)、(object_type, object_id, created_at) 复合索引覆盖，
+    # 不再单独建索引，避免每次写审计多维护三棵无用 B-Tree。
+    action = models.CharField(max_length=50, verbose_name='动作')
+    module = models.CharField(max_length=100, blank=True, default='', verbose_name='模块')
+    object_type = models.CharField(max_length=100, blank=True, default='', verbose_name='对象类型')
     object_id = models.CharField(max_length=64, blank=True, default='', db_index=True, verbose_name='对象 ID')
     object_repr = models.CharField(max_length=255, blank=True, default='', verbose_name='对象名称')
     remote_addr = models.CharField(max_length=64, blank=True, default='', verbose_name='来源 IP')

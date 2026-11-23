@@ -176,7 +176,7 @@ class MediaDownloadTest(TestCase):
 
 
 class ContractCheckTest(SimpleTestCase):
-    """接入契约 v2.2 检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
+    """接入契约 v2.3 检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
 
     SETTINGS = """\
 SECRET_KEY = env('SECRET_KEY', default='')
@@ -287,7 +287,7 @@ def audit_log(**kwargs):
             '# initial\n', encoding='utf-8'
         )
         marker = {
-            'contract': 'v2.2', 'tier': tier, 'project': 'fixture',
+            'contract': 'v2.3', 'tier': tier, 'project': 'fixture',
             'role': 'test', 'notes': notes,
             'external_boundaries': boundaries or [],
         }
@@ -422,6 +422,62 @@ def audit_log(**kwargs):
             self.codes_at(self.checker.check_project(root), 'FAIL'),
         )
 
+    def test_business_raw_and_extra_methods_are_not_raw_sql(self):
+        """client.raw() / parser.extra() 是普通业务方法，不能当 ORM 裸 SQL。"""
+        root = self.make_project()
+        (root / 'django' / 'core' / 'client.py').write_text(
+            'class Client:\n'
+            '    def raw(self, value):\n'
+            '        return value\n'
+            '    def extra(self, **kwargs):\n'
+            '        return kwargs\n'
+            '\n'
+            'client = Client()\n'
+            'client.raw("payload")\n'
+            'parser = Client()\n'
+            'parser.extra(verbose=True)\n',
+            encoding='utf-8',
+        )
+        self.assertNotIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
+    def test_rawsql_attribute_and_annassign_are_detected(self):
+        root = self.make_project()
+        (root / 'django' / 'core' / 'expr.py').write_text(
+            'expressions.RawSQL("SELECT 1")\n', encoding='utf-8'
+        )
+        self.assertIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+        typed = self.make_project(
+            settings_text=self.SETTINGS.replace(
+                "AUTH_USER_MODEL = 'core.User'",
+                "AUTH_USER_MODEL: str = 'core.User'",
+            ).replace(
+                "SECRET_KEY = env('SECRET_KEY', default='')",
+                "SECRET_KEY: str = env('SECRET_KEY', default='')",
+            )
+        )
+        codes = self.codes_at(self.checker.check_project(typed), 'FAIL')
+        self.assertNotIn('auth_user_model', codes)
+        self.assertNotIn('secret_key_literal', codes)
+
+    def test_audit_single_entry_catches_chained_delete(self):
+        """AuditLog.objects.filter(...).delete() 也要被门禁拦住。"""
+        root = self.make_project()
+        (root / 'django' / 'core' / 'views.py').write_text(
+            'from audit.models import AuditLog\n'
+            'AuditLog.objects.filter(action="x").delete()\n',
+            encoding='utf-8',
+        )
+        self.assertIn(
+            'audit_single_entry',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
     def test_audit_single_entry_ignores_audit_app_and_tests(self):
         root = self.make_project()
         (root / 'django' / 'audit' / 'internal.py').write_text(
@@ -546,7 +602,7 @@ def audit_log(**kwargs):
         (root / 'core').mkdir()
         (root / 'common').mkdir()
         (root / '.contract.json').write_text(json.dumps({
-            'contract': 'v2.2', 'tier': 2, 'project': 'flat', 'role': 'project',
+            'contract': 'v2.3', 'tier': 2, 'project': 'flat', 'role': 'project',
             'notes': '', 'external_boundaries': [],
         }), encoding='utf-8')
         codes = self.codes_at(self.checker.check_project(root), 'FAIL')
@@ -649,7 +705,7 @@ def audit_log(**kwargs):
     def test_json_report_shape(self):
         report = self.checker.check_project(self.make_project())
         data = self.checker.build_json(report)
-        self.assertEqual(data['contract'], 'v2.2')
+        self.assertEqual(data['contract'], 'v2.3')
         self.assertEqual(data['summary']['FAIL'], 0)
         self.assertIsInstance(data['findings'], list)
 
@@ -714,18 +770,31 @@ class RealIPMiddlewareTest(SimpleTestCase):
             # 回环本机反代的 proto 头要留给 SECURE_PROXY_SSL_HEADER
             self.assertEqual(request.META['HTTP_X_FORWARDED_PROTO'], 'https')
 
-    def test_docker_mode_uses_ipware_with_configured_proxy(self):
-        """Docker 模式（STANDALONE=False）走 django-ipware，按 proxy_count 取可信 IP。"""
+    def test_docker_mode_trusts_single_forwarded_ip(self):
+        """生产配置 IPWARE_PROXY_COUNT=0：Nginx 覆盖 XFF 为单个客户端 IP。"""
         from common.middleware.real_ip import RealIPMiddleware
 
         with override_settings(
-            STANDALONE=False, IPWARE_PROXY_COUNT=1,
+            STANDALONE=False, IPWARE_PROXY_COUNT=0,
             IPWARE_HEADER_ORDER=('HTTP_X_FORWARDED_FOR', 'REMOTE_ADDR'),
         ):
-            request = self._request('10.0.0.1', '203.0.113.7, 10.0.0.1')
+            request = self._request('10.0.0.1', '8.8.8.8')
             RealIPMiddleware(lambda r: None).process_request(request)
-            # proxy_count=1、left-most：最左段为真实客户端 IP
-            self.assertEqual(request._real_ip, '203.0.113.7')
+            self.assertEqual(request._real_ip, '8.8.8.8')
+            self.assertEqual(request.META['REMOTE_ADDR'], '8.8.8.8')
+
+    def test_docker_mode_rejects_multi_ip_forwarded_chain(self):
+        """双 IP 链不满足 proxy_count=0，回退 REMOTE_ADDR，客户端伪造不生效。"""
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(
+            STANDALONE=False, IPWARE_PROXY_COUNT=0,
+            IPWARE_HEADER_ORDER=('HTTP_X_FORWARDED_FOR', 'REMOTE_ADDR'),
+        ):
+            request = self._request('10.0.0.1', '1.1.1.1, 8.8.8.8')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request._real_ip, '10.0.0.1')
+            self.assertEqual(request.META['REMOTE_ADDR'], '10.0.0.1')
 
     def test_no_proxy_setting_strips_headers(self):
         from common.middleware.real_ip import RealIPMiddleware

@@ -1,7 +1,7 @@
 """独立审计 app 单测：入口、脱敏、上下文、Admin、信号、清理。"""
 from datetime import timedelta
 from io import StringIO
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from django.core.management import call_command
 from django.db import IntegrityError, transaction
@@ -170,11 +170,30 @@ class AuditRealWorldRegressionTest(TestCase):
         entry_user.save()
         self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
 
+    def test_non_password_update_fields_do_not_query_or_audit(self):
+        """登录等只更新 last_login 的保存不再多查 password，也不写改密日志。"""
+        self.user.set_password('ShouldNotBeSaved123')
+        self.user.save(update_fields=['last_login'])
+        self.assertFalse(AuditLog.objects.filter(action='password_change').exists())
+
+    def test_failed_password_update_leaves_no_audit(self):
+        """pre_save 只打标；UPDATE 失败时 post_save 不触发，不能留下假日志。"""
+        self.user.set_password('FailPass123')
+        # savepoint 隔离模拟的 UPDATE 失败，避免污染 TestCase 外层事务。
+        with transaction.atomic():
+            with patch.object(get_user_model(), '_save_table', side_effect=RuntimeError('db fail')):
+                with self.assertRaises(RuntimeError):
+                    self.user.save()
+        self.assertFalse(AuditLog.objects.filter(action='password_change').exists())
+
     def test_until_date_includes_whole_day(self):
         entry = audit_log(action='today', message='x')
-        today = timezone.now().date()
+        # _parse_time 用本地时区解释纯日期；UTC 日期在北京时间凌晨会差一天。
+        today = timezone.localdate()
         # until=今天必须包含当天任意时刻的记录（旧实现按午夜截断会漏查）。
         self.assertIn(entry, list(query_audit_logs(until=today, limit=2000)))
+        # 最常见的入参形态是字符串日期，同样要覆盖整天。
+        self.assertIn(entry, list(query_audit_logs(until=today.isoformat(), limit=2000)))
         # since=明天才排除今天的记录。
         tomorrow = today + timedelta(days=1)
         self.assertNotIn(entry, list(query_audit_logs(since=tomorrow, limit=2000)))
@@ -228,6 +247,30 @@ class AuditAdminMixinTest(TestCase):
         self.assertIn('phone', audit.first().changes)
         self.assertNotIn('password', audit.first().changes)
         self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
+        self.assertTrue(AuditLog.objects.filter(action='permission_change').exists())
+
+    def test_create_with_m2m_records_added_groups(self):
+        """Admin 新建时勾选 M2M 也要记 audit，不能只在 change=True 时记。"""
+        from django.contrib.auth.models import Group
+        group = Group.objects.create(name='ops')
+        new_user = get_user_model()(username='m2m-create')
+        form = Mock(changed_data=['groups'], instance=new_user)
+        self.model_admin.save_model(self.request, new_user, form, False)
+        new_user.groups.add(group)  # 模拟 form.save_m2m()
+        self.model_admin.save_related(self.request, form, [], False)
+        entry = AuditLog.objects.filter(action='permission_change').first()
+        self.assertIsNotNone(entry)
+        self.assertIn(str(group.pk), entry.changes['groups']['added'])
+
+    def test_m2m_only_change_has_no_empty_update(self):
+        """纯改 M2M 不应先写一条 changes={} 的 update。"""
+        from django.contrib.auth.models import Group
+        group = Group.objects.create(name='ops')
+        form = Mock(changed_data=[], instance=self.user)
+        self.model_admin.save_model(self.request, self.user, form, True)
+        self.user.groups.add(group)
+        self.model_admin.save_related(self.request, form, [], True)
+        self.assertFalse(AuditLog.objects.filter(action='update', changes={}).exists())
         self.assertTrue(AuditLog.objects.filter(action='permission_change').exists())
 
     def test_create_and_delete_records(self):
@@ -354,8 +397,10 @@ class AuditQueryAndExportTest(TestCase):
         request.user = self.user
         request.audit_request_id = 'req-export'
         response = export_audit_csv(query_audit_logs(), request=request)
-        b''.join(response.streaming_content)  # 触发生成器
+        content = b''.join(response.streaming_content).decode('utf-8-sig')
         self.assertTrue(AuditLog.objects.filter(action='audit.export').exists())
+        # 自审计不能混进本次跨页全选导出的结果。
+        self.assertNotIn('audit.export', content)
 
     def test_csv_time_is_localized(self):
         from django.utils import timezone as tz
@@ -395,6 +440,11 @@ class AuditPurgeCommandTest(TestCase):
         call_command('audit_purge', days=0, dry_run=True, stdout=out)
         self.assertIn('[dry-run]', out.getvalue())
         self.assertEqual(AuditLog.objects.count(), 1)
+
+    def test_negative_days_rejected_even_in_dry_run(self):
+        from django.core.management.base import CommandError
+        with self.assertRaises(CommandError):
+            call_command('audit_purge', days=-1, dry_run=True)
 
     def test_purge_deletes_and_leaves_marker(self):
         audit_log(action='old', message='x')

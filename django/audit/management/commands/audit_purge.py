@@ -6,7 +6,7 @@
 from datetime import timedelta
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from audit.models import AuditLog
@@ -29,7 +29,10 @@ class Command(BaseCommand):
         days = options['days']
         if days is None:
             days = getattr(settings, 'AUDIT_RETENTION_DAYS', 180)
-        before = timezone.now() - timedelta(days=int(days))
+        days = int(days)
+        if days < 0:
+            raise CommandError('--days 不能为负数')
+        before = timezone.now() - timedelta(days=days)
         qs = AuditLog.objects.filter(created_at__lt=before).exclude(action='audit.expire')
         count = qs.count()
         if options['dry_run']:

@@ -81,6 +81,32 @@ class JobServiceTest(TestCase):
             # 二次派发不应重复执行：execute_job 对非 pending 直接跳过。
             self.assertIsNone(JobService.execute_job(job.id))
 
+    def test_get_executor_is_singleton_under_concurrency(self):
+        """Waitress 多并发冷启动只能创建一个线程池，不能各自泄漏一个。"""
+        import threading
+        from jobs.services import job_service
+
+        original = job_service._executor
+        job_service._executor = None
+        try:
+            results = []
+            barrier = threading.Barrier(8)
+
+            def worker():
+                barrier.wait()
+                results.append(job_service._get_executor())
+
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(results), 8)
+            self.assertTrue(all(executor is results[0] for executor in results))
+            results[0].shutdown(wait=True)
+        finally:
+            job_service._executor = original
+
     def test_execute_job_claims_pending_before_handler(self):
         from jobs.handlers.registry import JOB_HANDLERS, register_handler
 
@@ -194,6 +220,14 @@ class JobAdminReadOnlyTest(TestCase):
 
 class JobsRecoverCommandTest(TestCase):
 
+    def test_negative_older_than_minutes_rejected(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        from io import StringIO
+
+        with self.assertRaises(CommandError):
+            call_command('jobs_recover', older_than_minutes=-1, dry_run=True, stdout=StringIO())
+
     def test_recover_marks_zombie_as_failed(self):
         from django.core.management import call_command
         from io import StringIO
@@ -207,6 +241,7 @@ class JobsRecoverCommandTest(TestCase):
 
         out = StringIO()
         call_command('jobs_recover', stdout=out)
+        self.assertIn('已恢复 1 个僵尸任务', out.getvalue())
         self.assertEqual(Job.objects.get(pk=zombie.pk).status, 'failed')
         self.assertEqual(Job.objects.get(pk=healthy.pk).status, 'success')
         self.assertTrue(zombie.logs.filter(level='error').exists())

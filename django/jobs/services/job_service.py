@@ -1,6 +1,7 @@
 # jobs/services/job_service.py
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from django.conf import settings
@@ -14,13 +15,19 @@ logger = logging.getLogger(__name__)
 
 # 裸机模式全局有界线程池：避免突发任务无限开线程、并发写 SQLite 触发 database is locked。
 _executor = None
+_executor_lock = threading.Lock()
 
 
 def _get_executor():
+    """双重检查 + 锁：Waitress 多并发冷启动时只创建一个线程池。"""
     global _executor
     if _executor is None:
-        max_workers = int(getattr(settings, 'JOBS_MAX_WORKERS', 2))
-        _executor = ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix='job')
+        with _executor_lock:
+            if _executor is None:
+                max_workers = int(getattr(settings, 'JOBS_MAX_WORKERS', 2))
+                _executor = ThreadPoolExecutor(
+                    max_workers=max(1, max_workers), thread_name_prefix='job'
+                )
     return _executor
 
 

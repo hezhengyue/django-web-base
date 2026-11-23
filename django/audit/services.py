@@ -9,7 +9,7 @@ from datetime import date, datetime
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, QuerySet
 from django.http import StreamingHttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
@@ -105,7 +105,16 @@ def _csv_cell(value):
     return text
 
 
-def _csv_stream(queryset):
+def _csv_stream(queryset, exclude_pk=None):
+    # Admin 的 get_queryset 带 select_related('actor')；CSV 用不到 actor，
+    # 去掉关联并把 changes/extra 等大 JSON 字段排除在 SELECT 之外。
+    # 已切片的 QuerySet 不能再改字段，保持原样即可。
+    if (
+        isinstance(queryset, QuerySet)
+        and not (queryset.query.low_mark or queryset.query.high_mark)
+    ):
+        queryset = queryset.select_related(None).only(*CSV_FIELDS)
+
     yield '\ufeff'  # UTF-8 BOM
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -113,8 +122,13 @@ def _csv_stream(queryset):
     yield buf.getvalue()
     buf.seek(0)
     buf.truncate(0)
-    for index, entry in enumerate(queryset.iterator(chunk_size=1000)):
-        if index >= MAX_EXPORT_ROWS:
+    written = 0
+    for entry in queryset.iterator(chunk_size=1000):
+        # audit.export 在流式响应返回前已落库；按主键跳过刚写的那条，
+        # 防止「跨页全选」导出把自己混进结果。
+        if exclude_pk is not None and getattr(entry, 'pk', None) == exclude_pk:
+            continue
+        if written >= MAX_EXPORT_ROWS:
             break
         writer.writerow([
             _csv_cell(
@@ -124,6 +138,7 @@ def _csv_stream(queryset):
             )
             for field in CSV_FIELDS
         ])
+        written += 1
         yield buf.getvalue()
         buf.seek(0)
         buf.truncate(0)
@@ -133,15 +148,20 @@ def export_audit_csv(queryset, filename='audit-logs.csv', request=None):
     """流式导出审计查询集：BOM + 本地时区 + 公式注入中和 + 行数上限。
 
     使用 StreamingHttpResponse + iterator 避免一次性把几万行拼进内存。
-    导出属于敏感操作，调用方传入 request 时会记一条 audit.export。
+    导出属于敏感操作，调用方传入 request 时会记一条 audit.export；
+    刚写入的这条会按主键排除，不会混进本次导出结果。
     """
-    response = StreamingHttpResponse(_csv_stream(queryset), content_type='text/csv; charset=utf-8')
-    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    audit_entry = None
     if request is not None:
-        audit_log(
+        audit_entry = audit_log(
             request=request, action='audit.export', module='审计',
             message=f'导出审计记录，上限 {MAX_EXPORT_ROWS} 行', event_type='security',
         )
+    response = StreamingHttpResponse(
+        _csv_stream(queryset, exclude_pk=audit_entry.pk if audit_entry is not None else None),
+        content_type='text/csv; charset=utf-8',
+    )
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
     return response
 
 

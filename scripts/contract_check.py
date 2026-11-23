@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/contract_check.py
-"""接入契约 v2.2 的机器可读检查器（CONTRACT.md 的判定实现）。
+"""接入契约 v2.3 的机器可读检查器（CONTRACT.md 的判定实现）。
 
 只用标准库 + AST 读源码，绝不 import Django settings：
   - 不触发 import 阶段的目录创建 / 环境变量校验
@@ -18,7 +18,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-CONTRACT_VERSION = "v2.2"
+CONTRACT_VERSION = "v2.3"
 VALID_TIERS = (1, 2, 3)
 
 TIER_TITLES = {
@@ -242,6 +242,52 @@ def _is_db_exec_call(node: ast.Call, method: str) -> bool:
     )
 
 
+def _call_chain_identifiers(node: ast.AST) -> tuple[set[str], set[str]]:
+    """收集调用链上的变量名与属性名，跳过中间的 ast.Call / ast.Subscript。
+
+    `User.objects.filter(...).raw()` 的 func 是 Attribute(raw) → Call(filter)
+    → Attribute(objects) → Name(User)，普通 dotted_name() 会在 Call 处断链。
+    """
+    names: set[str] = set()
+    attrs: set[str] = set()
+    while True:
+        while isinstance(node, (ast.Call, ast.Subscript)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if isinstance(node, ast.Attribute):
+            attrs.add(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Name):
+            names.add(node.id)
+            break
+        else:
+            break
+    return names, attrs
+
+
+def _is_sql_literal(value: ast.AST | None) -> bool:
+    return (
+        isinstance(value, ast.Constant)
+        and isinstance(value.value, str)
+        and " ".join(value.value.split()).upper().startswith(SQL_PREFIXES)
+    )
+
+
+def _is_orm_raw_call(node: ast.Call, method: str) -> bool:
+    """限定 .raw() / .extra() 的 ORM 形态，避免误伤普通业务方法。
+
+    - 属性链含 objects / _default_manager，或接收者是 qs / queryset；
+    - raw() 首参是 SQL 语句字面量；
+    - extra() 带 Django 的 select/where/tables 等关键字参数。
+    """
+    names, attrs = _call_chain_identifiers(node.func)
+    if attrs & {"objects", "_default_manager"} or names & {"qs", "queryset"}:
+        return True
+    if method == "raw":
+        return _is_sql_literal(node.args[0] if node.args else None)
+    extra_kwargs = {"select", "select_params", "where", "params", "tables", "order_by"}
+    return any(kw.arg in extra_kwargs for kw in node.keywords)
+
+
 def scan_raw_sql(root: Path) -> list[str]:
     """AST 判定 django/ 内的数据库连接/执行调用。
 
@@ -249,6 +295,11 @@ def scan_raw_sql(root: Path) -> list[str]:
       - <sqlite3|pymysql|psycopg2|psycopg|mysql.connector>.connect(...)
       - executemany / executescript 调用
       - 游标/连接对象上的 execute，或第一个参数为 SQL 语句字面量的 execute
+    ORM 逃生舱按调用形态判定：
+      - RawSQL(...) 与 expressions.RawSQL(...) 都命中；
+      - .raw() / .extra() 仅命中 objects / _default_manager / qs / queryset 链、
+        SQL 字面量首参或 extra(select=.../where=.../tables=...) 等 ORM 形态；
+      - client.raw()、parser.extra() 等普通业务方法不算裸 SQL。
     内置豁免严格按文件：
       - django/common/apps.py 的 PRAGMA 连接初始化
       - django/config/urls.py 的 SELECT 1 健康检查（大小写不敏感）
@@ -261,12 +312,18 @@ def scan_raw_sql(root: Path) -> list[str]:
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            if isinstance(node.func, ast.Name) and node.func.id == "RawSQL":
-                hits.append(f"{rel}:{node.lineno} (RawSQL())")
+            func = node.func
+            is_rawsql = (
+                (isinstance(func, ast.Name) and func.id == "RawSQL")
+                or (isinstance(func, ast.Attribute) and func.attr == "RawSQL")
+            )
+            if is_rawsql:
+                label = dotted_name(func) or "RawSQL"
+                hits.append(f"{rel}:{node.lineno} ({label}())")
                 continue
-            if not isinstance(node.func, ast.Attribute):
+            if not isinstance(func, ast.Attribute):
                 continue
-            full = dotted_name(node.func)
+            full = dotted_name(func)
             head, _, method = full.rpartition(".")
 
             if method == "connect" and head in CONNECT_MODULES:
@@ -274,7 +331,8 @@ def scan_raw_sql(root: Path) -> list[str]:
                 continue
             # Django ORM 自带的裸 SQL 逃生舱：.raw() / .extra() / RawSQL()。
             if method in ("raw", "extra"):
-                hits.append(f"{rel}:{node.lineno} ({full}())")
+                if _is_orm_raw_call(node, method):
+                    hits.append(f"{rel}:{node.lineno} ({full or method}())")
                 continue
             if method not in DB_EXEC_METHODS:
                 continue
@@ -360,7 +418,7 @@ def check_urls_security(root: Path) -> bool:
 def check_auth_user_model(settings_tree: ast.Module | None) -> bool:
     node = assignment_node(settings_tree, "AUTH_USER_MODEL")
     return (
-        isinstance(node, ast.Assign)
+        isinstance(node, (ast.Assign, ast.AnnAssign))
         and isinstance(node.value, ast.Constant)
         and node.value.value == "core.User"
     )
@@ -438,7 +496,8 @@ def scan_audit_direct_writes(root: Path) -> list[str]:
                     or ".audit_logs." in full
                     or head_name(func.value) == "AuditLog"
                 ):
-                    hits.append(f"{rel}:{node.lineno} ({full})")
+                    label = full or f"AuditLog().{func.attr}"
+                    hits.append(f"{rel}:{node.lineno} ({label})")
                 elif func.attr in ("save", "delete"):
                     # AuditLog(...).save()：调用者的接收者是 AuditLog(...) 构造调用。
                     receiver = func.value
@@ -454,10 +513,20 @@ def scan_audit_direct_writes(root: Path) -> list[str]:
 
 
 def head_name(node: ast.AST) -> str:
-    """取属性链最左端的名字，如 AuditLog.objects -> AuditLog。"""
-    while isinstance(node, ast.Attribute):
-        node = node.value
-    return node.id if isinstance(node, ast.Name) else ""
+    """取属性链最左端的名字，跳过中间 Call/Subscript。
+
+    AuditLog.objects.filter(...).delete() 的 func.value 是 ast.Call，
+    不解包会漏掉链式写审计的绕过。
+    """
+    while True:
+        while isinstance(node, (ast.Call, ast.Subscript)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if isinstance(node, ast.Attribute):
+            node = node.value
+        elif isinstance(node, ast.Name):
+            return node.id
+        else:
+            return ""
 
 
 def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
@@ -629,7 +698,7 @@ def check_project(root: Path) -> Report:
 
     secret_node = assignment_node(settings_tree, "SECRET_KEY")
     secret_literal = (
-        isinstance(secret_node, ast.Assign)
+        isinstance(secret_node, (ast.Assign, ast.AnnAssign))
         and isinstance(secret_node.value, ast.Constant)
         and isinstance(secret_node.value.value, str)
         and secret_node.value.value.startswith("django-insecure")
@@ -738,7 +807,7 @@ def build_json(report: Report) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="检查 Django 项目是否符合 django-web-base 接入契约 v2.2"
+        description="检查 Django 项目是否符合 django-web-base 接入契约 v2.3"
     )
     parser.add_argument("root", nargs="?", default=".", help="项目根目录（默认当前目录）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")

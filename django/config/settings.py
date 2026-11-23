@@ -170,7 +170,7 @@ MIDDLEWARE = [
     'whitenoise.middleware.WhiteNoiseMiddleware',
     # 必须在 AxesMiddleware / AuditContextMiddleware 之前修正 REMOTE_ADDR
     'common.middleware.real_ip.RealIPMiddleware',
-    # 请求级审计上下文（request_id / request 对象），ContextVar 实现，兼容线程与 async
+    # 请求级审计上下文（request_id / request 对象），ContextVar 实现；仅 WSGI，与 middleware.py 声明一致
     'audit.middleware.AuditContextMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',

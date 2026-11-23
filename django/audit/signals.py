@@ -5,7 +5,7 @@
 """
 from django.conf import settings
 from django.contrib.auth.signals import user_logged_in, user_logged_out, user_login_failed
-from django.db.models.signals import pre_save
+from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 
 from .middleware import get_current_request
@@ -82,23 +82,39 @@ def _connect_axes_lockout():
 _connect_axes_lockout()
 
 
-@receiver(pre_save, sender=settings.AUTH_USER_MODEL, dispatch_uid='audit.user.password_change')
-def on_user_password_change(sender, instance, **kwargs):
-    """监听密码变更：覆盖管理员改他人密码、本人自助改密码、代码 set_password 三条路径。
+@receiver(pre_save, sender=settings.AUTH_USER_MODEL, dispatch_uid='audit.user.password_change.mark')
+def mark_user_password_change(sender, instance, **kwargs):
+    """只比对并打标，真正写日志推迟到 post_save。
 
     Django UserAdmin 编辑页的 password 是只读哈希框，永远不会进 changed_data，
-    因此不能靠 save_model 的 form.changed_data 捕获；pre_save 直接比对哈希才可靠。
+    因此只能比对哈希；但 pre_save 阶段直接写审计会在 UPDATE 失败时留下假日志。
     """
-    if instance.pk is None:
+    # 上一次保存若在 pre_save 打标后失败，标记会残留在实例上；重新保存时先清掉。
+    instance.__dict__.pop('_audit_password_changed', None)
+    if kwargs.get('raw') or instance._state.adding or instance.pk is None:
+        return
+    update_fields = kwargs.get('update_fields')
+    if update_fields is not None and 'password' not in update_fields:
+        # 登录只更新 last_login；这类保存没必要多查一次 password。
         return
     old = sender._default_manager.filter(pk=instance.pk).only('password').first()
     if old is None or old.password == instance.password:
         return
+    instance._audit_password_changed = True
+
+
+@receiver(post_save, sender=settings.AUTH_USER_MODEL, dispatch_uid='audit.user.password_change')
+def on_user_password_change(sender, instance, **kwargs):
+    """UPDATE 成功后再留痕，覆盖管理员改他人密码、自助改密码、set_password 三条路径。"""
+    if not getattr(instance, '_audit_password_changed', False):
+        return
+    delattr(instance, '_audit_password_changed')
     request = get_current_request()
     actor = getattr(request, 'user', None) if request is not None else None
+    if actor is None or not getattr(actor, 'is_authenticated', False):
+        actor = instance
     audit_log(
         request=request, action='password_change', module='安全事件',
-        actor=actor if actor is not None and getattr(actor, 'is_authenticated', False) else instance,
-        instance=instance, message='密码被修改', event_type='security',
+        actor=actor, instance=instance, message='密码被修改', event_type='security',
         extra={'admin': bool(request is not None and getattr(request, 'path', '').startswith('/admin/'))},
     )

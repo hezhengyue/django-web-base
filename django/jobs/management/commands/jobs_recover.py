@@ -5,7 +5,7 @@
 """
 from datetime import timedelta
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from jobs.models import Job
@@ -24,6 +24,8 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         qs = Job.objects.filter(status='running')
         minutes = options['older_than_minutes']
+        if minutes < 0:
+            raise CommandError('--older-than-minutes 不能为负数')
         if minutes > 0:
             qs = qs.filter(started_at__lt=timezone.now() - timedelta(minutes=minutes))
         count = qs.count()
@@ -31,10 +33,12 @@ class Command(BaseCommand):
             self.stdout.write(f'[dry-run] 发现 {count} 个僵尸任务')
             return
         now = timezone.now()
+        recovered = 0
         for job in qs.iterator():
             job.status = 'failed'
             job.error_message = '进程异常中断，任务被恢复命令标记为失败'
             job.finished_at = now
             job.save(update_fields=['status', 'error_message', 'finished_at', 'updated_at'])
             job.logs.create(level='error', message=job.error_message)
-        self.stdout.write(self.style.SUCCESS(f'已恢复 {count} 个僵尸任务'))
+            recovered += 1
+        self.stdout.write(self.style.SUCCESS(f'已恢复 {recovered} 个僵尸任务'))
