@@ -31,7 +31,7 @@ class MailHandler(BaseHandler):
             message='这是一个测试任务邮件',
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[
-                'test@test.com'
+                'test@example.com'  # RFC 2606 保留域名，不会误发到真实公网
             ],
             fail_silently=False,
         )

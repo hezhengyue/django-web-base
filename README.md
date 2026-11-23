@@ -1,6 +1,6 @@
 # django-web-base —— Django 双模式统一底座
 
-当前版本：**v2.1.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计。
+当前版本：**v2.2.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计；v2.2 修复审计事务/改密/M2M/日期边界与只追加绕过等硬 Bug，Nginx 升至 1.31.9 修复 HTTP/2 RCE，契约收紧 ORM raw/extra 与审计直写门禁。
 
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
@@ -151,7 +151,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ## 7. 接入契约（给派生项目）
 
-[CONTRACT.md](CONTRACT.md) 定义 v2.1 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 24 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
+[CONTRACT.md](CONTRACT.md) 定义 v2.2 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 24 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
 
 ```bash
 ./start.sh contract:check                  # 检查当前项目
@@ -160,7 +160,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh contract:check --strict         # WARN 也算失败
 ```
 
-检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2.1 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
+检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2.2 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
 
 ### 7.1 任务中心接口（派生项目直接复用）
 
@@ -171,7 +171,7 @@ GET /jobs/<id>/                              # staff：进度详情，含 starte
 GET /jobs/<id>/logs/?after_id=<int>&limit=500  # staff：增量拉取，上限 2000，响应带 has_more
 ```
 
-派发用 `transaction.on_commit` 包裹，避免 Worker 在 `create()` 提交前读不到 Job；裸机线程显式 `close_old_connections()` 且异常只记日志，不向线程顶层裸抛；单测可用 `JOBS_SYNC_IN_TESTS=true` 让 `dispatch` 同步执行。
+派发用 `transaction.on_commit` 包裹，避免 Worker 在 `create()` 提交前读不到 Job；裸机用有界 `ThreadPoolExecutor`（`JOBS_MAX_WORKERS`，默认 2）替代无限 daemon 线程，减少并发写 SQLite 的锁冲突；`execute_job()` 用条件更新把 pending 抢成 running，重复派发直接跳过；进程异常中断遗留的 running 僵尸任务用 `python manage.py jobs_recover`（支持 `--dry-run` / `--older-than-minutes`）标记失败。线程内显式 `close_old_connections()` 且异常只记日志；单测可用 `JOBS_SYNC_IN_TESTS=true` 让 `dispatch` 同步执行。
 
 派生项目要加自己的任务处理器，在自己的 `AppConfig.ready()` 里调 `from jobs.handlers.registry import register_handler; register_handler('my_type', MyHandler)` 即可，不用改母版的 `registry.py`。
 
@@ -192,12 +192,15 @@ audit_log(
 )
 ```
 
-- 模型 `AuditLog`：UUID 主键、操作人外键（可空）+ `actor_name` 快照、`created_at`、`action`、`module`、对象三元组、`remote_addr`、`request_id`、`changes`/`extra` JSONField；索引 `(created_at, action)`、`(module, created_at)`。
-- 敏感字段统一脱敏：`password/token/secret/cookie/session/csrf/authorization/api_key` 等键的值写成 `***`；绝不记录凭据明文。
-- `AuditContextMiddleware` 生成/透传 `X-Request-ID`（清洗后写入响应头），并用 `ContextVar` 提供当前请求上下文，兼容 Waitress 线程与 ASGI。
-- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；`password_change`、`permission_change` 作为安全事件单独留痕。`core.UserAdmin` 已接入。
-- 审计后台 `AuditLogAdmin` 只读，提供时间/操作人/IP/动作/模块筛选与分页，禁止新增/修改/删除历史。
-- 登录、退出、登录失败、Axes 账号锁定由 `audit/signals.py` 自动记录；清理任务 `audit.tasks.clean_old_audit_logs` 默认不进 Beat，按 `AUDIT_RETENTION_DAYS` 显式触发。
+- 模型 `AuditLog`：UUID 主键、操作人外键（可空）+ `actor_name` 快照、`created_at`、`action`、`module`、对象三元组、`remote_addr`、`request_id`、`changes`/`extra` JSONField；复合索引 `(action, created_at)`、`(module, created_at)`、`(object_type, object_id, created_at)`。
+- 只追加：`AuditLogQuerySet` 拦 `update/bulk_update/bulk_create(update_conflicts)/delete`，`AuditLog.save()` 强制 INSERT、实例 `delete()` 抛 `AuditLogImmutable`；唯一删除通道 `expire_audit_logs()` 走底层删除并写 `audit.expire` 自留痕。
+- 写入兜底：`audit_log()` 在独立 savepoint 中写库，失败只记运行日志并返回 `None`，不会让外层 `transaction.atomic()` 变成 aborted；不接 `**kwargs`，拼错参数名直接报错。
+- 敏感字段统一脱敏：`password/token/secret/cookie/session/csrf/authorization/api_key/private_key/credential/jwt/salt` 等键的值写成 `***`；`sanitize_value` 限制递归深度与条目数，绝不记录凭据明文。
+- 查询与导出：`build_audit_queryset()` 返回未切片 QuerySet（可继续 filter/分页），`query_audit_logs(limit=200)` 为带上限的便捷入口；`export_audit_csv()` 流式导出（BOM + 本地时区 + `=+-@` 公式注入中和 + 50000 行上限），带 `request` 时记一条 `audit.export`。
+- `AuditContextMiddleware` 生成/透传 `X-Request-ID`（清洗后写入响应头），用 `ContextVar` 提供请求上下文；**仅支持 WSGI**（Waitress），ASGI 需改写为 `@sync_and_async_middleware`。
+- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；多对多在 `save_related()` 前后对比 pk 集合记录真实增删；`password_change` 由 `audit/signals.py` 的 `pre_save` 监听密码哈希变化（覆盖管理员改他人、本人自助改、代码 `set_password` 三条路径），`permission_change` 作为安全事件留痕。`core.UserAdmin` 已接入。
+- 审计后台 `AuditLogAdmin` 只读，提供时间/操作人/IP/动作/模块筛选、分页与 CSV 导出 action，禁止新增/修改/删除历史。
+- 登录、退出、登录失败、Axes 账号锁定由 `audit/signals.py` 自动记录（可用 `AUDIT_CAPTURE_EVENTS` 按事件关闭避免双写）；清理任务 `audit.tasks.clean_old_audit_logs` 默认不进 Beat，按 `AUDIT_RETENTION_DAYS` 显式触发，另有 `python manage.py audit_purge --days N --dry-run`。
 
 验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
 

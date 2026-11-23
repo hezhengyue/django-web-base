@@ -90,8 +90,17 @@ PROJECT_NAME = env('PROJECT_NAME', default=BASE_DIR.name)
 # HOSTS 可写 host 或 host:port（例如 10.1.0.90:8800）
 _raw_hosts = env.list('HOSTS', default=[])
 _raw_hosts = list(dict.fromkeys(['localhost', '127.0.0.1', *_raw_hosts]))
-# ALLOWED_HOSTS 不带端口；CSRF_TRUSTED_ORIGINS 保留端口
-ALLOWED_HOSTS = sorted({h.split(':', 1)[0] if ':' in h else h for h in _raw_hosts})
+# ALLOWED_HOSTS 不带端口；CSRF_TRUSTED_ORIGINS 保留端口。
+# 解析端口时区分 IPv4(host:port) 与 IPv6([::1]:port)，避免把 [::1] 切成 '['。
+def _host_without_port(host):
+    host = host.strip()
+    if host.startswith('['):
+        return host[1:host.index(']')] if ']' in host else host
+    if host.count(':') == 1:
+        return host.split(':', 1)[0]
+    return host  # 纯 IPv6 无方括号时不含端口，保持原样
+
+ALLOWED_HOSTS = sorted({_host_without_port(h) for h in _raw_hosts})
 # DEBUG 同时放开 http/https 便于本地开发；非 DEBUG 时按 USE_HTTPS 收紧，
 # 避免生产 HTTPS 还额外信任明文 http:// 来源。
 if DEBUG:
@@ -287,6 +296,8 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TIME_LIMIT = 300
+# 裸机模式任务线程池上限：并发写 SQLite 时避免 database is locked。
+JOBS_MAX_WORKERS = env.int('JOBS_MAX_WORKERS', default=2)
 SESSION_COOKIE_AGE = env.int('SESSION_COOKIE_AGE', default=1200)
 
 
@@ -342,7 +353,9 @@ STATIC_URL = '/static/'
 MEDIA_URL = '/media/'
 STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
-    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+    # CompressedStaticFilesStorage 生成 .gz/.br 但不改文件名，
+    # 不像 ManifestStaticFilesStorage 那样因漏引用文件在运行时 500。
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
 }
 # best-effort 预建（失败只告警，真正预建交给启动入口）。
 # static/ 也包含在内：即便使用者删掉 static/img/.gitkeep，首次运行也不会触发 staticfiles.W004。
@@ -393,6 +406,13 @@ LOGGING = {
             'stream': sys.stdout,
             'level': LOG_LEVEL,
         },
+    },
+}
+
+# 文件 handler 只在裸机模式注册：Docker 下 dictConfig 仍会实例化
+# 未在 handlers 声明的类，白白创建 TimedRotatingFileHandler 线程与文件句柄。
+if not IN_DOCKER:
+    LOGGING['handlers'].update({
         'app_file': {
             'class': 'logging.handlers.TimedRotatingFileHandler',
             'formatter': 'file',
@@ -418,8 +438,7 @@ LOGGING = {
             'encoding': 'utf-8',
             'level': 'INFO' if DEBUG else 'WARNING', 'delay': True,
         },
-    },
-}
+    })
 
 if IN_DOCKER:
     _root_handlers = ['console']

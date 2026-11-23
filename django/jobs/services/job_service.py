@@ -1,7 +1,7 @@
 # jobs/services/job_service.py
 
 import logging
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from django.conf import settings
 from django.db import close_old_connections, transaction
@@ -11,6 +11,17 @@ from jobs.models import Job
 from jobs.models import JobLog
 
 logger = logging.getLogger(__name__)
+
+# 裸机模式全局有界线程池：避免突发任务无限开线程、并发写 SQLite 触发 database is locked。
+_executor = None
+
+
+def _get_executor():
+    global _executor
+    if _executor is None:
+        max_workers = int(getattr(settings, 'JOBS_MAX_WORKERS', 2))
+        _executor = ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix='job')
+    return _executor
 
 
 class JobService:
@@ -26,12 +37,23 @@ class JobService:
 
     @staticmethod
     def execute_job(job_id):
-        """真正执行任务；Docker 的 Celery 任务与裸机线程共用这一实现。"""
+        """真正执行任务；Docker 的 Celery 任务与裸机线程共用这一实现。
+
+        用条件更新做幂等：只有把 pending 抢成 running 的调用方才继续执行，
+        Celery 重试或误触发的二次派发会直接跳过，避免同一 Job 被跑两次。
+        """
         from jobs.handlers.registry import JOB_HANDLERS
+
+        claimed = Job.objects.filter(id=job_id, status='pending').update(
+            status='running', started_at=timezone.now(), updated_at=timezone.now(),
+        )
+        if not claimed:
+            logger.info('任务 %s 已非 pending，跳过重复执行', job_id)
+            return None
 
         job = Job.objects.get(id=job_id)
         try:
-            JobService.start(job)
+            JobService.log(job, '任务开始执行')
             handler_class = JOB_HANDLERS[job.job_type]
             result = handler_class(job).handle()
             JobService.success(job, result)
@@ -61,13 +83,9 @@ class JobService:
                 run_job.delay(job.id)
                 return
 
-            thread = threading.Thread(
-                target=JobService._run_in_thread,
-                args=(job.id,),
-                daemon=True,
-                name=f'job-{job.id}',
-            )
-            thread.start()
+            # 有界线程池替代无限 daemon 线程；非 daemon 让进程退出时等待在途任务，
+            # 减少部署更新时被强杀留下的僵尸任务。
+            _get_executor().submit(JobService._run_in_thread, job.id)
 
         transaction.on_commit(launch)
 

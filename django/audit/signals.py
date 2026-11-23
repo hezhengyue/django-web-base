@@ -5,8 +5,10 @@
 """
 from django.conf import settings
 from django.contrib.auth.signals import user_logged_in, user_logged_out, user_login_failed
+from django.db.models.signals import pre_save
 from django.dispatch import receiver
 
+from .middleware import get_current_request
 from .services import audit_log
 
 ALL_EVENTS = ('login', 'logout', 'login_failed', 'lockout')
@@ -29,7 +31,7 @@ def on_user_logged_in(sender, request, user, **kwargs):
         return
     audit_log(
         request=request, action='login', module='安全事件',
-        instance=user, message='登录成功', event_type='security',
+        actor=user, instance=user, message='登录成功', event_type='security',
     )
 
 
@@ -39,7 +41,7 @@ def on_user_logged_out(sender, request, user, **kwargs):
         return
     audit_log(
         request=request, action='logout', module='安全事件',
-        instance=user, message='退出登录', event_type='security',
+        actor=user, instance=user, message='退出登录', event_type='security',
     )
 
 
@@ -78,3 +80,25 @@ def _connect_axes_lockout():
 
 
 _connect_axes_lockout()
+
+
+@receiver(pre_save, sender=settings.AUTH_USER_MODEL, dispatch_uid='audit.user.password_change')
+def on_user_password_change(sender, instance, **kwargs):
+    """监听密码变更：覆盖管理员改他人密码、本人自助改密码、代码 set_password 三条路径。
+
+    Django UserAdmin 编辑页的 password 是只读哈希框，永远不会进 changed_data，
+    因此不能靠 save_model 的 form.changed_data 捕获；pre_save 直接比对哈希才可靠。
+    """
+    if instance.pk is None:
+        return
+    old = sender._default_manager.filter(pk=instance.pk).only('password').first()
+    if old is None or old.password == instance.password:
+        return
+    request = get_current_request()
+    actor = getattr(request, 'user', None) if request is not None else None
+    audit_log(
+        request=request, action='password_change', module='安全事件',
+        actor=actor if actor is not None and getattr(actor, 'is_authenticated', False) else instance,
+        instance=instance, message='密码被修改', event_type='security',
+        extra={'admin': bool(request is not None and getattr(request, 'path', '').startswith('/admin/'))},
+    )

@@ -74,6 +74,35 @@ class JobServiceTest(TestCase):
                 JobService.execute_job = original
         self.assertEqual(called, [job.id])
 
+    def test_execute_job_is_idempotent(self):
+        job = JobService.create('mail', '幂等任务')
+        Job.objects.filter(pk=job.pk).update(status='running')
+        with mock.patch('jobs.tasks.run_job.delay'):
+            # 二次派发不应重复执行：execute_job 对非 pending 直接跳过。
+            self.assertIsNone(JobService.execute_job(job.id))
+
+    def test_execute_job_claims_pending_before_handler(self):
+        from jobs.handlers.registry import JOB_HANDLERS, register_handler
+
+        called = []
+
+        class DummyHandler:
+            def __init__(self, job):
+                self.job = job
+
+            def handle(self):
+                called.append(self.job.pk)
+                return {'ok': True}
+
+        key = 'test_idempotent_handler'
+        register_handler(key, DummyHandler)
+        self.addCleanup(JOB_HANDLERS.pop, key, None)
+        job = Job.objects.create(job_type=key, name='认领测试')
+        JobService.execute_job(job.id)
+        self.assertEqual(called, [job.id])
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'success')
+
     def test_dispatch_defers_until_transaction_commit(self):
         job = JobService.create('mail', '延迟派发任务')
         with self.settings(STANDALONE=False):
@@ -161,6 +190,26 @@ class JobAdminReadOnlyTest(TestCase):
             self.assertFalse(admin.has_add_permission(None))
             self.assertFalse(admin.has_change_permission(None))
             self.assertFalse(admin.has_delete_permission(None))
+
+
+class JobsRecoverCommandTest(TestCase):
+
+    def test_recover_marks_zombie_as_failed(self):
+        from django.core.management import call_command
+        from io import StringIO
+
+        zombie = Job.objects.create(job_type='mail', name='僵尸任务', status='running')
+        healthy = Job.objects.create(job_type='mail', name='正常任务', status='success')
+        out = StringIO()
+        call_command('jobs_recover', dry_run=True, stdout=out)
+        self.assertIn('[dry-run]', out.getvalue())
+        self.assertEqual(Job.objects.get(pk=zombie.pk).status, 'running')
+
+        out = StringIO()
+        call_command('jobs_recover', stdout=out)
+        self.assertEqual(Job.objects.get(pk=zombie.pk).status, 'failed')
+        self.assertEqual(Job.objects.get(pk=healthy.pk).status, 'success')
+        self.assertTrue(zombie.logs.filter(level='error').exists())
 
 
 class HandlerRegistryTest(TestCase):

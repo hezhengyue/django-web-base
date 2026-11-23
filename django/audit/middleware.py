@@ -1,6 +1,9 @@
-"""请求级审计上下文。
+"""请求级审计上下文（仅 WSGI）。
 
-ContextVar 实现：Waitress 同步线程池与 ASGI 异步任务都不会串上下文。
+本中间件继承 MiddlewareMixin，适用于底座默认的 Waitress/WSGI 同步线程池。
+ASGI 下 MiddlewareMixin 的 process_request/process_response 会在不同 Context
+拷贝里运行，ContextVar token 无法跨 Context reset；如将来切换 ASGI，需改写为
+@sync_and_async_middleware 的标准 __call__ 形式。
 业务代码在拿不到 request 时，audit_log() 会从这里回退读取当前请求。
 """
 import uuid
@@ -40,10 +43,14 @@ class AuditContextMiddleware(MiddlewareMixin):
 
     def process_response(self, request, response):
         self._reset(request)
-        try:
-            response.setdefault('X-Request-ID', getattr(request, 'audit_request_id', ''))
-        except Exception:
-            pass
+        # 前置中间件短路时 process_request 未执行，此时 request_id 为空，
+        # 不要写出一个空的 X-Request-ID 响应头。
+        request_id = getattr(request, 'audit_request_id', '')
+        if request_id:
+            try:
+                response.setdefault('X-Request-ID', request_id)
+            except Exception:
+                pass
         return response
 
     def process_exception(self, request, exception):

@@ -3,7 +3,7 @@ from django.contrib import admin
 
 from .models import AuditLog
 from .services import audit_log, export_audit_csv
-from .utils import model_to_changes, object_info
+from .utils import m2m_changes, model_to_changes, object_info
 
 
 class AuditModelAdmin(admin.ModelAdmin):
@@ -28,6 +28,12 @@ class AuditModelAdmin(admin.ModelAdmin):
         old_obj = None
         if change and obj.pk:
             old_obj = type(obj)._default_manager.filter(pk=obj.pk).first()
+        # save_related 阶段才写 M2M；M2M manager 是延迟查询，必须在改动前
+        # 把旧 pk 集合物化下来，否则对比时两边查到的都是新值。
+        request._audit_m2m_old_pks = {
+            f.name: set(getattr(old_obj, f.name).values_list('pk', flat=True))
+            for f in self.model._meta.many_to_many
+        } if old_obj is not None else {}
         super().save_model(request, obj, form, change)
 
         module = self._module_name()
@@ -38,21 +44,44 @@ class AuditModelAdmin(admin.ModelAdmin):
             message=f'{action} {self.model._meta.verbose_name}',
             extra={'admin': True},
         )
+        # 密码变更由 audit.signals 的 pre_save 统一捕获（含自助改密/代码改密），
+        # 此处不再用 form.changed_data——UserAdmin 的 password 是只读哈希框，永远不进 changed_data。
         if not change:
             return
-        if 'password' in changed:
-            audit_log(
-                request=request, action='password_change', module='安全事件',
-                instance=obj, message='密码被修改', event_type='security',
-                extra={'admin': True},
-            )
-        permission_fields = {'groups', 'user_permissions', 'is_superuser', 'is_staff', 'is_active'}
-        if permission_fields.intersection(changed):
+        scalar_permission_fields = {'is_superuser', 'is_staff', 'is_active'}
+        if scalar_permission_fields.intersection(changed):
             audit_log(
                 request=request, action='permission_change', module='安全事件',
                 instance=obj, message='权限被修改', event_type='security',
-                extra={'admin': True, 'fields': sorted(permission_fields.intersection(changed))},
+                extra={'admin': True, 'fields': sorted(scalar_permission_fields.intersection(changed))},
             )
+
+    def save_related(self, request, form, formsets, change):
+        """M2M 在 save_related 阶段才落库，前后对比 pks 记录真实增删。"""
+        super().save_related(request, form, formsets, change)
+        if not change:
+            return
+        obj = form.instance
+        old_pks_map = getattr(request, '_audit_m2m_old_pks', {})
+        m2m_fields = [f.name for f in self.model._meta.many_to_many]
+        collected = {}
+        for name in m2m_fields:
+            delta = m2m_changes(old_pks_map.get(name, set()), obj, name, self.audit_exclude_fields)
+            if delta:
+                collected[name] = delta
+        if not collected:
+            return
+        security_fields = {'groups', 'user_permissions'}
+        is_security = bool(security_fields.intersection(collected))
+        audit_log(
+            request=request,
+            action='permission_change' if is_security else 'update',
+            module='安全事件' if is_security else self._module_name(),
+            instance=obj, message='多对多关联被修改',
+            event_type='security' if is_security else None,
+            changes=collected,
+            extra={'admin': True, 'm2m': True},
+        )
 
     def delete_model(self, request, obj):
         object_type, object_id, object_repr = object_info(obj)
@@ -103,7 +132,7 @@ class AuditLogAdmin(admin.ModelAdmin):
 
     @admin.action(description='导出选中记录为 CSV')
     def export_selected_csv(self, request, queryset):
-        return export_audit_csv(queryset)
+        return export_audit_csv(queryset, request=request)
 
     def get_queryset(self, request):
         return super().get_queryset(request).select_related('actor')

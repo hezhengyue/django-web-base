@@ -8,10 +8,11 @@ import logging
 from datetime import date, datetime
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Q
-from django.http import HttpResponse
+from django.http import StreamingHttpResponse
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
+from django.utils.dateparse import parse_date, parse_datetime
 
 from .middleware import get_current_request
 from .models import AuditLog
@@ -21,6 +22,7 @@ logger = logging.getLogger('audit')
 
 MAX_MESSAGE_LENGTH = 8000
 MAX_QUERY_LIMIT = 2000
+MAX_EXPORT_ROWS = 50000
 CSV_HEADER = ('时间', '操作人', '来源IP', '动作', '模块', '对象', '描述')
 CSV_FIELDS = (
     'created_at', 'actor_name', 'remote_addr', 'action',
@@ -28,32 +30,37 @@ CSV_FIELDS = (
 )
 
 
+def _as_aware(value):
+    """统一补齐时区：naive 时间按当前时区解释，避免 USE_TZ 下的告警与 8 小时偏差。"""
+    if value is not None and timezone.is_naive(value):
+        return timezone.make_aware(value)
+    return value
+
+
 def _parse_time(value, *, end=False):
     if value in (None, ''):
         return None
     if isinstance(value, datetime):
-        return value
+        return _as_aware(value)
     if isinstance(value, date):
-        return datetime.combine(value, datetime.max.time() if end else datetime.min.time())
+        return _as_aware(datetime.combine(value, datetime.max.time() if end else datetime.min.time()))
     text = str(value).strip()
+    # 纯日期（YYYY-MM-DD）必须先识别：parse_datetime 会把它当成 00:00:00，
+    # end=True 时查不到当天任何数据。
+    day = parse_date(text)
+    if day is not None:
+        return _as_aware(datetime.combine(day, datetime.max.time() if end else datetime.min.time()))
     parsed = parse_datetime(text)
-    if parsed is not None:
-        return parsed
-    try:
-        parsed = datetime.fromisoformat(text)
-        if timezone.is_naive(parsed):
-            parsed = timezone.make_aware(parsed)
-        return parsed
-    except ValueError:
-        return None
+    if parsed is None:
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    return _as_aware(parsed)
 
 
-def query_audit_logs(*, since=None, until=None, actor='', action='', module='',
-                     q='', limit=200):
-    """按条件查询审计记录，返回按 -created_at 排序的 QuerySet。
-
-    仅提供 limit（UUID 主键不支持 id < last_id 游标）。limit 上限 2000。
-    """
+def build_audit_queryset(*, since=None, until=None, actor='', action='', module='', q=''):
+    """构造筛选后的未切片 QuerySet，调用方可继续 .filter() / 分页 / 导出。"""
     qs = AuditLog.objects.all()
     start = _parse_time(since)
     end = _parse_time(until, end=True)
@@ -75,6 +82,19 @@ def query_audit_logs(*, since=None, until=None, actor='', action='', module='',
             Q(object_repr__icontains=q) | Q(message__icontains=q) |
             Q(request_id__icontains=q)
         )
+    return qs
+
+
+def query_audit_logs(*, since=None, until=None, actor='', action='', module='',
+                     q='', limit=200):
+    """按条件查询并按 -created_at 排序，返回已限制条数的 QuerySet。
+
+    需要继续 filter / 分页 / 导出时用 build_audit_queryset()。
+    仅提供 limit（UUID 主键不支持 id < last_id 游标），上限 2000。
+    """
+    qs = build_audit_queryset(
+        since=since, until=until, actor=actor, action=action, module=module, q=q,
+    )
     return qs[:max(1, min(int(limit), MAX_QUERY_LIMIT))]
 
 
@@ -85,15 +105,43 @@ def _csv_cell(value):
     return text
 
 
-def export_audit_csv(queryset, filename='audit-logs.csv'):
-    """把审计查询集导出为带 UTF-8 BOM 的 CSV，并中和公式注入。"""
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
+def _csv_stream(queryset):
+    yield '\ufeff'  # UTF-8 BOM
+    buf = io.StringIO()
+    writer = csv.writer(buf)
     writer.writerow(CSV_HEADER)
-    for entry in queryset:
-        writer.writerow([_csv_cell(getattr(entry, field, '')) for field in CSV_FIELDS])
-    response = HttpResponse('\ufeff' + buffer.getvalue(), content_type='text/csv; charset=utf-8')
+    yield buf.getvalue()
+    buf.seek(0)
+    buf.truncate(0)
+    for index, entry in enumerate(queryset.iterator(chunk_size=1000)):
+        if index >= MAX_EXPORT_ROWS:
+            break
+        writer.writerow([
+            _csv_cell(
+                timezone.localtime(getattr(entry, field)).strftime('%Y-%m-%d %H:%M:%S')
+                if field == 'created_at' and getattr(entry, field, None) is not None
+                else getattr(entry, field, '')
+            )
+            for field in CSV_FIELDS
+        ])
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+
+def export_audit_csv(queryset, filename='audit-logs.csv', request=None):
+    """流式导出审计查询集：BOM + 本地时区 + 公式注入中和 + 行数上限。
+
+    使用 StreamingHttpResponse + iterator 避免一次性把几万行拼进内存。
+    导出属于敏感操作，调用方传入 request 时会记一条 audit.export。
+    """
+    response = StreamingHttpResponse(_csv_stream(queryset), content_type='text/csv; charset=utf-8')
     response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    if request is not None:
+        audit_log(
+            request=request, action='audit.export', module='审计',
+            message=f'导出审计记录，上限 {MAX_EXPORT_ROWS} 行', event_type='security',
+        )
     return response
 
 
@@ -171,12 +219,12 @@ def audit_log(
     remote_addr=None,
     extra=None,
     event_type=None,
-    **kwargs,
 ):
     """写一条审计记录，成功返回 AuditLog，写库失败只记运行日志并返回 None。
 
     禁止把 password / token / secret / cookie 传进 changes 或 extra：
     sanitize_value 会把敏感键的值替换为 ***。
+    不接收 **kwargs：拼错参数名（msg= / ip=）必须显式报错，不能静默丢数据。
     """
     if request is None:
         request = get_current_request()
@@ -193,20 +241,23 @@ def audit_log(
         request_id = getattr(request, 'audit_request_id', '') or request.META.get('HTTP_X_REQUEST_ID', '')
 
     try:
-        return AuditLog.objects.create(
-            actor=actor_obj,
-            actor_name=resolved_name,
-            action=str(action)[:50],
-            module=str(module)[:100],
-            object_type=str(object_type or auto_type)[:100],
-            object_id=str(object_id or auto_id)[:64],
-            object_repr=str(object_repr or auto_repr)[:255],
-            remote_addr=_resolve_remote_addr(request, remote_addr),
-            request_id=str(request_id)[:64],
-            changes=sanitize_value(changes) if isinstance(changes, dict) else {},
-            message=str(message)[:MAX_MESSAGE_LENGTH],
-            extra=extras,
-        )
+        # 独立 savepoint：外层业务在 transaction.atomic() 中时，审计写入失败
+        # 只回滚这个 savepoint，不会把整个外层事务标记为 broken（PG 下尤其致命）。
+        with transaction.atomic():
+            return AuditLog.objects.create(
+                actor=actor_obj,
+                actor_name=resolved_name,
+                action=str(action)[:50],
+                module=str(module)[:100],
+                object_type=str(object_type or auto_type)[:100],
+                object_id=str(object_id or auto_id)[:64],
+                object_repr=str(object_repr or auto_repr)[:255],
+                remote_addr=_resolve_remote_addr(request, remote_addr),
+                request_id=str(request_id)[:64],
+                changes=sanitize_value(changes) if isinstance(changes, dict) else {},
+                message=str(message)[:MAX_MESSAGE_LENGTH],
+                extra=extras,
+            )
     except Exception:
         # 审计失败绝不能拖垮业务：任何异常（含 ValueError/类型错误）都只记运行日志。
         logger.exception('审计日志写入失败 action=%s module=%s', action, module)

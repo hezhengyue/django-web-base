@@ -11,7 +11,7 @@ class AuditLogImmutable(Exception):
 
 
 class AuditLogQuerySet(models.QuerySet):
-    """审计记录查询集：update/bulk_update/delete 一律禁止。
+    """审计记录查询集：update/bulk_update/delete 及 upsert 一律禁止。
 
     唯一合法的删除通道是 expire_audit_logs()，它直接调父类 delete 绕过拦截，
     并写一条 audit.expire 自留痕。
@@ -22,6 +22,12 @@ class AuditLogQuerySet(models.QuerySet):
 
     def bulk_update(self, *args, **kwargs):
         raise AuditLogImmutable('审计记录不可 bulk_update')
+
+    def bulk_create(self, objs, *args, **kwargs):
+        # update_conflicts=True 是 UPDATE 伪装成 INSERT，能改写旧审计记录。
+        if kwargs.get('update_conflicts'):
+            raise AuditLogImmutable('审计记录不可 bulk_create(update_conflicts=True)')
+        return super().bulk_create(objs, *args, **kwargs)
 
     def delete(self):
         raise AuditLogImmutable('审计记录不可 delete，清理请用 expire_audit_logs()')
@@ -34,7 +40,10 @@ class AuditLogQuerySet(models.QuerySet):
         """
         if before is None:
             days = getattr(settings, 'AUDIT_RETENTION_DAYS', 180) if days is None else days
-            before = timezone.now() - timedelta(days=int(days))
+            days = int(days)
+            if days < 0:
+                raise ValueError('审计保留天数 days 不能为负数')
+            before = timezone.now() - timedelta(days=days)
         qs = self.filter(created_at__lt=before).exclude(action='audit.expire')
         # 直接调父类实现，绕过子类 future 的 delete 拦截。
         deleted, _ = models.QuerySet.delete(qs)
@@ -89,15 +98,24 @@ class AuditLog(models.Model):
         verbose_name_plural = '操作审计'
         ordering = ['-created_at', '-id']
         indexes = [
-            models.Index(fields=['created_at', 'action'], name='audit_created_action_idx'),
+            # 最左前缀要匹配最常用的过滤列：先 action 再时间，
+            # 让 WHERE action=? ORDER BY created_at DESC 吃得到索引。
+            models.Index(fields=['action', 'created_at'], name='audit_action_created_idx'),
             models.Index(fields=['module', 'created_at'], name='audit_module_created_idx'),
+            # object_type / object_id 几乎总是联合查，合并为单一复合索引。
+            models.Index(fields=['object_type', 'object_id', 'created_at'], name='audit_obj_created_idx'),
         ]
 
     def save(self, *args, **kwargs):
-        # objects.create() / bulk_create() 走新增，放行；已存在的记录不可重写。
+        # 仅放行新增，且强制 INSERT：即使有人构造 AuditLog(id=旧主键).save()，
+        # _state.adding 也是 True，此时靠 force_insert 撞 PK 抛 IntegrityError，
+        # 而不是让 Django 查到旧行后执行 UPDATE 覆盖历史。
         if not self._state.adding:
             raise AuditLogImmutable('审计记录不可修改')
-        return super().save(*args, **kwargs)
+        if kwargs.get('force_update'):
+            raise AuditLogImmutable('审计记录不可 force_update')
+        kwargs.pop('force_insert', None)
+        return super().save(*args, force_insert=True, **kwargs)
 
     def delete(self, *args, **kwargs):
         raise AuditLogImmutable('审计记录不可删除，清理请用 expire_audit_logs()')

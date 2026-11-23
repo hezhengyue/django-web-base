@@ -19,6 +19,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Shanghai
       - LOG_DIR=/app/logs
       - STATIC_ROOT=/app/staticfiles
       - MEDIA_ROOT=/app/media
@@ -49,6 +50,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Shanghai
       - DJANGO_SETTINGS_MODULE=config.settings
     depends_on:
       redis:
@@ -74,6 +76,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Shanghai
       - DJANGO_SETTINGS_MODULE=config.settings
     depends_on:
       redis:
@@ -92,6 +95,8 @@ services:
 
   redis:
     image: redis:7.2.13-alpine3.21
+    environment:
+      - TZ=Asia/Shanghai
     # 默认不映射宿主机端口：Docker 会写 iptables DOCKER 链并绕过 ufw/firewalld。
     # 本地调试确需连接时才放开，且只绑回环：
     # ports:
@@ -111,7 +116,8 @@ services:
     restart: unless-stopped
     logging: *default-logging
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      # 用 REDISCLI_AUTH 而非 -a，避免密码明文出现在 stderr 警告里。
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -124,6 +130,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Shanghai
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_DB=${POSTGRES_DB}
@@ -141,7 +148,10 @@ services:
       retries: 5
 
   nginx:
-    image: nginx:1.26.3-alpine3.20
+    # 使用修复了 CVE-2026-123633 / CVE-2026-123007 的 1.31.9 版本
+    image: registry.cn-chengdu.aliyuncs.com/zhengyue/nginx:1.31.9-alpine
+    environment:
+      - TZ=Asia/Shanghai
     ports:
       - "80:80"
       - "443:443"

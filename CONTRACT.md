@@ -1,4 +1,4 @@
-# django-web-base 接入契约 v2.1
+# django-web-base 接入契约 v2.2
 
 凡从本模板派生的 Django 项目，均按本文件对齐。`./start.sh contract:check` 是它的机器可读形式；文档与检查器输出不一致时，以检查器为准。
 
@@ -25,7 +25,7 @@
 | `auth_app` / `auth_middleware` | Django Auth 是唯一认证体系 | `django.contrib.auth` 在 INSTALLED_APPS，`AuthenticationMiddleware` 在 MIDDLEWARE |
 | `admin_app` | Admin 纳入底座 | `django.contrib.admin` 在 INSTALLED_APPS（由 v1 第 2 层升格） |
 | `audit_app` / `audit_service` | 统一审计纳入底座 | `audit.apps.AuditConfig` 在 INSTALLED_APPS，`django/audit/models.py` 定义 `AuditLog`、`django/audit/services.py` 定义 `audit_log()`；禁止第三方审计插件 |
-| `audit_single_entry` | 审计只走统一入口 | 业务代码（排除 `django/audit/` 自身与测试）不得直接调 `AuditLog.objects.create/update/bulk_update/delete`，只能 `audit_log()` |
+| `audit_single_entry` | 审计只走统一入口 | 业务代码（排除 `django/audit/` 自身与测试）不得直接调 `AuditLog.objects.create/bulk_create/update/bulk_update/delete`，也不得 `AuditLog(...).save()/delete()`，只能 `audit_log()` |
 | `audit_append_only` | 审计只追加不可改 | `django/audit/models.py` 定义 `AuditLogQuerySet`（拦 update/bulk_update/delete）与 `AuditLogImmutable`；唯一删除通道为 `expire_audit_logs()` |
 | `axes_app` / `axes_middleware` / `axes_backend` | 防爆破三件套齐全 | `axes`、`AxesMiddleware`、`AxesStandaloneBackend` 三处均在位 |
 | `real_ip_middleware` | 统一真实 IP 中间件 | `common.middleware.real_ip.RealIPMiddleware` 在 MIDDLEWARE |
@@ -36,8 +36,8 @@
 | `secret_key_literal` | 密钥不硬编码 | settings 存在 `SECRET_KEY` 赋值且不是 `django-insecure...` 字面量 |
 | `health_and_media_urls` | 健康检查与媒体鉴权就位 | `django/config/urls.py` 存在含 `SELECT 1` 字面量的函数，且引用 `staff_member_required` 视图 |
 | `orm_and_migrations` | 数据访问走 ORM | `django/core/models.py` 使用 Django ORM 模型，`django/` 下存在 `migrations/0*.py` |
-| `no_raw_sql_in_django` | Web 进程内禁止裸 SQL | `django/` 内不得调用 `sqlite3/pymysql/psycopg2/psycopg/mysql.connector` 的 `connect()`；不得调用 `executemany` / `executescript`；游标/连接对象上的 `execute` 或首参为 SQL 语句字面量的 `execute` 同样禁止（业务对象的 `runner.execute('install')` 不算）。AST 判定，内置豁免**仅限** `django/config/urls.py` 的 `SELECT 1` 与 `django/common/apps.py` 的 `PRAGMA` 初始化；**不提供业务白名单** |
-| `contract_marker` | 契约登记合法 | 项目根 `.contract.json` 合法，`contract == "v2.1"`，`tier` 属于 1/2/3 |
+| `no_raw_sql_in_django` | Web 进程内禁止裸 SQL | `django/` 内不得调用 `sqlite3/pymysql/psycopg2/psycopg/mysql.connector` 的 `connect()`；不得调用 `executemany` / `executescript`；游标/连接对象上的 `execute` 或首参为 SQL 语句字面量的 `execute` 同样禁止；ORM 逃生舱 `.raw()` / `.extra()` / `RawSQL()` 也禁止（业务对象的 `runner.execute('install')` 不算）。AST 判定，内置豁免**仅限** `django/config/urls.py` 的 `SELECT 1` 与 `django/common/apps.py` 的 `PRAGMA` 初始化；**不提供业务白名单** |
+| `contract_marker` | 契约登记合法 | 项目根 `.contract.json` 合法，`contract == "v2.2"`，`tier` 属于 1/2/3 |
 
 自己写登录、自己起 server、改目录结构、在 `django/` 内直连数据库 —— 一律不合规。
 
@@ -79,7 +79,7 @@
 
 ```json
 {
-  "contract": "v2.1",
+  "contract": "v2.2",
   "tier": 2,
   "project": "django-web-base",
   "role": "reference",
@@ -92,4 +92,4 @@ v1 的 `raw_sql_allowlist` 已取消：`django/` 内裸 SQL 一律 FAIL，只有
 
 ## 版本演进
 
-`contract` 值与本文件头部版本一致。**新增或收紧检查项升次版本**（v1 → v2 → v2.1），已登记项目不会因模板升级被静默判为不合规；措辞与示例修正不升版本。
+`contract` 值与本文件头部版本一致。**新增或收紧检查项升次版本**（v1 → v2 → v2.1 → v2.2），已登记项目不会因模板升级被静默判为不合规；措辞与示例修正不升版本。

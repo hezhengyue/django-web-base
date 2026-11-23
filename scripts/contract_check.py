@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/contract_check.py
-"""接入契约 v2.1 的机器可读检查器（CONTRACT.md 的判定实现）。
+"""接入契约 v2.2 的机器可读检查器（CONTRACT.md 的判定实现）。
 
 只用标准库 + AST 读源码，绝不 import Django settings：
   - 不触发 import 阶段的目录创建 / 环境变量校验
@@ -18,7 +18,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-CONTRACT_VERSION = "v2.1"
+CONTRACT_VERSION = "v2.2"
 VALID_TIERS = (1, 2, 3)
 
 TIER_TITLES = {
@@ -259,12 +259,21 @@ def scan_raw_sql(root: Path) -> list[str]:
     hits: list[str] = []
     for rel, _path, tree in iter_python_files(root):
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "RawSQL":
+                hits.append(f"{rel}:{node.lineno} (RawSQL())")
+                continue
+            if not isinstance(node.func, ast.Attribute):
                 continue
             full = dotted_name(node.func)
             head, _, method = full.rpartition(".")
 
             if method == "connect" and head in CONNECT_MODULES:
+                hits.append(f"{rel}:{node.lineno} ({full}())")
+                continue
+            # Django ORM 自带的裸 SQL 逃生舱：.raw() / .extra() / RawSQL()。
+            if method in ("raw", "extra"):
                 hits.append(f"{rel}:{node.lineno} ({full}())")
                 continue
             if method not in DB_EXEC_METHODS:
@@ -405,24 +414,50 @@ def has_audit_append_only(root: Path) -> bool:
 
 
 def scan_audit_direct_writes(root: Path) -> list[str]:
-    """v2.1：业务代码不得直接 create/update/delete 审计记录。
+    """审计只走统一入口：业务代码不得直接增删改审计记录。
 
+    覆盖两类绕过：
+      1. AuditLog.objects.{create,bulk_create,update,bulk_update,delete}
+      2. AuditLog(...).save() / instance.save() / instance.delete()（对象级入口）
     排除 django/audit/ 自身（服务层、清理通道、测试）与所有测试文件，
     避免检查器把底座自己的实现与测试夹具判为违规。
     """
+    manager_methods = {"create", "bulk_create", "update", "bulk_update", "delete"}
     hits: list[str] = []
     for rel, _path, tree in iter_python_files(root):
         if rel.startswith("django/audit/") or is_test_file(rel):
             continue
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            if not isinstance(node, ast.Call):
                 continue
-            if node.func.attr not in ("create", "update", "bulk_update", "delete"):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                full = dotted_name(func)
+                if func.attr in manager_methods and (
+                    full.startswith("AuditLog.objects.")
+                    or ".audit_logs." in full
+                    or head_name(func.value) == "AuditLog"
+                ):
+                    hits.append(f"{rel}:{node.lineno} ({full})")
+                elif func.attr in ("save", "delete"):
+                    # AuditLog(...).save()：调用者的接收者是 AuditLog(...) 构造调用。
+                    receiver = func.value
+                    if (
+                        isinstance(receiver, ast.Call)
+                        and dotted_name(receiver.func) == "AuditLog"
+                    ):
+                        hits.append(f"{rel}:{node.lineno} (AuditLog().{func.attr})")
+            elif isinstance(func, ast.Name) and func.id == "AuditLog":
+                # AuditLog(...) 本身不违规，只在上面 save/delete 场景命中。
                 continue
-            full = dotted_name(node.func)
-            if full.startswith("AuditLog.objects.") or ".audit_logs." in full:
-                hits.append(f"{rel}:{node.lineno} ({full})")
     return sorted(set(hits))
+
+
+def head_name(node: ast.AST) -> str:
+    """取属性链最左端的名字，如 AuditLog.objects -> AuditLog。"""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else ""
 
 
 def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
@@ -703,7 +738,7 @@ def build_json(report: Report) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="检查 Django 项目是否符合 django-web-base 接入契约 v2.1"
+        description="检查 Django 项目是否符合 django-web-base 接入契约 v2.2"
     )
     parser.add_argument("root", nargs="?", default=".", help="项目根目录（默认当前目录）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")

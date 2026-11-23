@@ -4,6 +4,7 @@ from io import StringIO
 from unittest.mock import Mock
 
 from django.core.management import call_command
+from django.db import IntegrityError, transaction
 
 from django.contrib import admin
 from django.contrib.auth import get_user_model
@@ -121,6 +122,82 @@ class AuditLogServiceTest(TestCase):
         self.assertIn('created_at', model_admin.list_display)
         self.assertIn('remote_addr', model_admin.list_display)
         self.assertEqual(model_admin.ordering, ('-created_at',))
+
+
+class AuditRealWorldRegressionTest(TestCase):
+    """用真实 ORM/Admin 请求路径覆盖评审指出的隐藏 Bug，不再用 Mock 伪造场景。"""
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username='frank', password='pass12345', phone='13800000000',
+            is_staff=True, is_superuser=True,
+        )
+
+    def test_audit_write_inside_transaction_does_not_break_outer_tx(self):
+        """审计写入失败被 savepoint 隔离，外层事务仍可继续执行业务 SQL。"""
+        with transaction.atomic():
+            from unittest.mock import patch
+            with patch('audit.services.AuditLog.objects.create', side_effect=RuntimeError('db down')):
+                self.assertIsNone(audit_log(action='x', message='will fail'))
+            # 外层事务未 broken：这条写入必须成功。
+            get_user_model().objects.create(username='after-failure')
+        self.assertTrue(get_user_model().objects.filter(username='after-failure').exists())
+
+    def test_existing_pk_save_cannot_overwrite_audit(self):
+        entry = audit_log(action='original', message='keep')
+        forged = AuditLog(id=entry.id, action='tampered', message='hacked')
+        # savepoint 隔离 IntegrityError，避免污染 TestCase 外层事务。
+        with transaction.atomic():
+            with self.assertRaises(IntegrityError):
+                forged.save()
+        self.assertEqual(AuditLog.objects.get(pk=entry.pk).action, 'original')
+
+    def test_bulk_create_update_conflicts_blocked(self):
+        with self.assertRaises(Exception):
+            AuditLog.objects.bulk_create([AuditLog(action='x')], update_conflicts=True)
+
+    def test_password_change_via_admin_view_is_audited(self):
+        """真实走 /admin/core/user/<id>/password/ 改密，pre_save 必须留下 password_change。"""
+        self.client.force_login(self.user)
+        url = f'/admin/core/user/{self.user.pk}/password/'
+        response = self.client.post(url, {'password1': 'NewPass12345', 'password2': 'NewPass12345'})
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
+
+    def test_password_change_via_set_password_is_audited(self):
+        entry_user = get_user_model().objects.get(pk=self.user.pk)
+        entry_user.set_password('AnotherPass123')
+        entry_user.save()
+        self.assertTrue(AuditLog.objects.filter(action='password_change').exists())
+
+    def test_until_date_includes_whole_day(self):
+        entry = audit_log(action='today', message='x')
+        today = timezone.now().date()
+        # until=今天必须包含当天任意时刻的记录（旧实现按午夜截断会漏查）。
+        self.assertIn(entry, list(query_audit_logs(until=today, limit=2000)))
+        # since=明天才排除今天的记录。
+        tomorrow = today + timedelta(days=1)
+        self.assertNotIn(entry, list(query_audit_logs(since=tomorrow, limit=2000)))
+
+    def test_m2m_changes_record_actual_pks(self):
+        from django.contrib.auth.models import Group
+        from audit.utils import m2m_changes
+        group = Group.objects.create(name='ops')
+        old_pks = set(self.user.groups.values_list('pk', flat=True))
+        self.user.groups.add(group)
+        delta = m2m_changes(old_pks, self.user, 'groups')
+        self.assertIn(str(group.pk), delta.get('added', []))
+
+    def test_save_model_does_not_emit_garbage_m2m_value(self):
+        """M2M 字段不得被 model_to_changes 序列化成 'auth.Group.None'。"""
+        admin_instance = AuditModelAdmin(get_user_model(), admin.site)
+        request = RequestFactory().post(f'/admin/core/user/{self.user.pk}/change/')
+        request.user = self.user
+        form = Mock(changed_data=['groups', 'phone'])
+        admin_instance.save_model(request, self.user, form, True)
+        entry = AuditLog.objects.filter(action='update').first()
+        self.assertNotIn('groups', entry.changes)
+        self.assertNotIn('auth.Group', str(entry.changes))
 
 
 class AuditAdminMixinTest(TestCase):
@@ -266,10 +343,27 @@ class AuditQueryAndExportTest(TestCase):
 
     def test_csv_bom_and_formula_neutralized(self):
         response = export_audit_csv(query_audit_logs())
-        content = response.content.decode('utf-8-sig')
+        raw = b''.join(response.streaming_content)
+        content = raw.decode('utf-8-sig')
         self.assertIn('操作人', content)
         self.assertIn("'=1+1 危险公式", content)
-        self.assertTrue(response.content.startswith(b'\xef\xbb\xbf'))
+        self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
+
+    def test_export_logs_itself_when_request_given(self):
+        request = RequestFactory().post('/admin/audit/auditlog/')
+        request.user = self.user
+        request.audit_request_id = 'req-export'
+        response = export_audit_csv(query_audit_logs(), request=request)
+        b''.join(response.streaming_content)  # 触发生成器
+        self.assertTrue(AuditLog.objects.filter(action='audit.export').exists())
+
+    def test_csv_time_is_localized(self):
+        from django.utils import timezone as tz
+        entry = audit_log(action='localized', message='x')
+        response = export_audit_csv(AuditLog.objects.filter(pk=entry.pk))
+        content = b''.join(response.streaming_content).decode('utf-8-sig')
+        local = tz.localtime(entry.created_at).strftime('%Y-%m-%d %H:%M:%S')
+        self.assertIn(local, content)
 
 
 class AuditAppendOnlyTest(TestCase):
