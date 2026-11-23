@@ -392,6 +392,90 @@ class User(AbstractUser):
             self.codes_at(self.checker.check_project(root), 'FAIL'),
         )
 
+    def test_business_execute_is_not_raw_sql(self):
+        root = self.make_project()
+        (root / 'django' / 'core' / 'runner.py').write_text(
+            "class Runner:\n"
+            "    def execute(self, command):\n"
+            "        return command\n"
+            "\n"
+            "runner = Runner()\n"
+            "runner.execute('install')\n",
+            encoding='utf-8',
+        )
+        self.assertNotIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+        (root / 'django' / 'core' / 'adapter.py').write_text(
+            "with connection.cursor() as cursor:\n"
+            "    cursor.execute('SELECT * FROM users')\n",
+            encoding='utf-8',
+        )
+        self.assertIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
+    def test_bulk_db_methods_and_strict_exempt_files(self):
+        root = self.make_project()
+        (root / 'django' / 'core' / 'bulk.py').write_text(
+            "cursor.executemany('INSERT INTO t VALUES (?)', rows)\n",
+            encoding='utf-8',
+        )
+        self.assertIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+        # PRAGMA 只在 django/common/apps.py 豁免，换文件即 FAIL
+        other = self.make_project()
+        (other / 'django' / 'core' / 'db.py').write_text(
+            "cursor.execute('PRAGMA journal_mode=WAL')\n", encoding='utf-8'
+        )
+        self.assertIn(
+            'no_raw_sql_in_django',
+            self.codes_at(self.checker.check_project(other), 'FAIL'),
+        )
+
+    def test_flat_layout_is_not_accepted(self):
+        """平铺布局不再兼容：项目根有 manage.py 也不替代 django/ 结构。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'manage.py').write_text('# flat\n', encoding='utf-8')
+        (root / 'config').mkdir()
+        (root / 'core').mkdir()
+        (root / 'common').mkdir()
+        (root / '.contract.json').write_text(json.dumps({
+            'contract': 'v2', 'tier': 2, 'project': 'flat', 'role': 'project',
+            'notes': '', 'external_boundaries': [],
+        }), encoding='utf-8')
+        codes = self.codes_at(self.checker.check_project(root), 'FAIL')
+        self.assertIn('layout_django_dir', codes)
+        self.assertIn('settings_parse', codes)
+
+    def test_external_boundary_must_be_a_real_relative_file(self):
+        root = self._tier3_project()
+        # 只登记目录名 → WARN
+        (root / 'system').mkdir(exist_ok=True)
+        self.write_marker(root, external_boundaries=[{
+            'path': 'system', 'privilege': 'root',
+            'reason': 'sudo 特权', 'interface': 'stdin',
+        }])
+        self.assertIn(
+            'external_boundaries',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+        # 包含 .. → WARN
+        self.write_marker(root, external_boundaries=[{
+            'path': 'system/../django/manage.py', 'privilege': 'root',
+            'reason': 'sudo 特权', 'interface': 'stdin',
+        }])
+        self.assertIn(
+            'external_boundaries',
+            self.codes_at(self.checker.check_project(root), 'WARN'),
+        )
+
     def test_virtualenv_is_not_scanned(self):
         root = self.make_project()
         venv = root / 'django' / '.venv-check' / 'Lib' / 'site-packages' / 'django'
@@ -486,10 +570,20 @@ class RealIPMiddlewareTest(SimpleTestCase):
         from common.middleware.real_ip import RealIPMiddleware
 
         with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
+            # 反代用 $proxy_add_x_forwarded_for：真实客户端 IP 在最右侧
             request = self._request('127.0.0.1', '203.0.113.7, 10.0.0.1')
             RealIPMiddleware(lambda r: None).process_request(request)
-            self.assertEqual(request.META['REMOTE_ADDR'], '203.0.113.7')
+            self.assertEqual(request.META['REMOTE_ADDR'], '10.0.0.1')
             self.assertNotIn('HTTP_X_FORWARDED_FOR', request.META)
+
+    def test_spoofed_left_ip_is_ignored(self):
+        from common.middleware.real_ip import RealIPMiddleware
+
+        with override_settings(STANDALONE=True, TRUST_LOCAL_PROXY=True):
+            # 左侧是客户端伪造值，取反代追加的最右侧真实 IP
+            request = self._request('127.0.0.1', '198.51.100.77, 203.0.113.7')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '203.0.113.7')
 
     def test_direct_client_header_is_stripped(self):
         from common.middleware.real_ip import RealIPMiddleware
@@ -515,14 +609,20 @@ class RealIPMiddlewareTest(SimpleTestCase):
             RealIPMiddleware(lambda r: None).process_request(request)
             self.assertEqual(request.META['REMOTE_ADDR'], '203.0.113.7')
 
+            # 最右侧非法时继续往左找合法值；全非法才回退 REMOTE_ADDR
             request = self._request('127.0.0.1', 'not-an-ip')
             RealIPMiddleware(lambda r: None).process_request(request)
             self.assertEqual(request.META['REMOTE_ADDR'], '127.0.0.1')
+
+            request = self._request('127.0.0.1', '203.0.113.7, not-an-ip')
+            RealIPMiddleware(lambda r: None).process_request(request)
+            self.assertEqual(request.META['REMOTE_ADDR'], '203.0.113.7')
 
 
 class AxesLockoutResponseTest(SimpleTestCase):
     """锁定响应：API 路径/JSON 请求返回 JSON，admin 表单返回 HTML。"""
 
+    @override_settings(AXES_COOLOFF_MINUTES=60)
     def test_api_returns_json(self):
         from common.utils.axes import axes_lockout_response
 

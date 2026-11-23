@@ -1,7 +1,11 @@
 # jobs/tests.py
+from datetime import timedelta
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from jobs.admin import JobAdmin, JobLogAdmin
 from jobs.models import Job, JobLog
@@ -11,38 +15,47 @@ from jobs.services.job_service import JobService
 class JobServiceTest(TestCase):
     """创建/状态流转必须更新 updated_at（auto_now 依赖 update_fields）。"""
 
+    @staticmethod
+    def _rewind_updated_at(job):
+        """把库里的时间戳回拨 5 秒，避开时钟粒度导致的偶发相等。"""
+        past = timezone.now() - timedelta(seconds=5)
+        Job.objects.filter(pk=job.pk).update(updated_at=past)
+        return past
+
     def test_create_and_lifecycle_updates_updated_at(self):
         job = JobService.create('mail', '测试任务', {'to': 'a@example.com'})
         self.assertEqual(job.status, 'pending')
         self.assertEqual(job.payload, {'to': 'a@example.com'})
-        original = job.updated_at
 
+        past = self._rewind_updated_at(job)
         JobService.start(job)
         job.refresh_from_db()
         self.assertEqual(job.status, 'running')
         self.assertIsNotNone(job.started_at)
-        self.assertGreater(job.updated_at, original)
+        self.assertGreater(job.updated_at, past)
 
-        started = job.updated_at
+        past = self._rewind_updated_at(job)
         JobService.progress(job, 5, 10)
         job.refresh_from_db()
         self.assertEqual(job.progress, 50)
-        self.assertGreater(job.updated_at, started)
+        self.assertGreater(job.updated_at, past)
 
-        progressed = job.updated_at
+        past = self._rewind_updated_at(job)
         JobService.success(job, {'sent': 1})
         job.refresh_from_db()
         self.assertEqual(job.status, 'success')
         self.assertEqual(job.result, {'sent': 1})
         self.assertIsNotNone(job.finished_at)
-        self.assertGreater(job.updated_at, progressed)
+        self.assertGreater(job.updated_at, past)
 
     def test_failed_updates_updated_at_and_writes_log(self):
         job = JobService.create('mail', '失败任务')
+        past = self._rewind_updated_at(job)
         JobService.failed(job, 'boom')
         job.refresh_from_db()
         self.assertEqual(job.status, 'failed')
         self.assertEqual(job.error_message, 'boom')
+        self.assertGreater(job.updated_at, past)
         self.assertTrue(job.logs.filter(level='error').exists())
 
     def test_dispatch_sync_mode_runs_execute(self):
@@ -60,6 +73,17 @@ class JobServiceTest(TestCase):
             finally:
                 JobService.execute_job = original
         self.assertEqual(called, [job.id])
+
+    def test_dispatch_defers_until_transaction_commit(self):
+        job = JobService.create('mail', '延迟派发任务')
+        with self.settings(STANDALONE=False):
+            with mock.patch('django.db.transaction.on_commit') as on_commit:
+                JobService.dispatch(job)
+            self.assertTrue(on_commit.called)
+            launch = on_commit.call_args[0][0]
+            with mock.patch('jobs.tasks.run_job.delay') as delay:
+                launch()
+        delay.assert_called_once_with(job.id)
 
 
 class JobViewPermissionTest(TestCase):
@@ -103,6 +127,29 @@ class JobViewPermissionTest(TestCase):
         JobLog.objects.create(job=self.job, level='info', message='第二条')
         response = self.client.get(self.logs_url, {'after_id': last_id})
         self.assertEqual([row['message'] for row in response.json()['logs']], ['第二条'])
+
+    def test_logs_limit_and_has_more(self):
+        User = get_user_model()
+        staff = User.objects.create_user('staff2', password='pass12345', is_staff=True)
+        self.client.force_login(staff)
+        for i in range(5):
+            JobLog.objects.create(job=self.job, level='info', message=f'第 {i} 条')
+
+        response = self.client.get(self.logs_url, {'limit': 2})
+        data = response.json()
+        self.assertEqual(len(data['logs']), 2)
+        self.assertTrue(data['has_more'])
+
+        response = self.client.get(
+            self.logs_url, {'limit': 2, 'after_id': data['logs'][-1]['id']}
+        )
+        data2 = response.json()
+        self.assertEqual(len(data2['logs']), 2)
+        self.assertNotEqual(data2['logs'][0]['id'], data['logs'][0]['id'])
+
+        # 非法 limit 回落默认值，日志总量未超过 500
+        response = self.client.get(self.logs_url, {'limit': 'bad'})
+        self.assertFalse(response.json()['has_more'])
 
 
 class JobAdminReadOnlyTest(TestCase):

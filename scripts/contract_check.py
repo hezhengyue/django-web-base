@@ -31,15 +31,20 @@ TIER_TITLES = {
 IGNORED_DIRS = {
     "__pycache__", "site-packages", "dist-packages", "node_modules",
     "build", "dist", ".git", "migrations",
-    # 便携运行时（源码开发在 runtime/，交付包平铺在 python/）
-    "runtime", "python",
-    # 离线依赖与运行期数据目录，不属于源码
-    "vendor", "data", "staticfiles", "media", "logs",
+    # 便携运行时与离线依赖、运行期数据目录，不属于源码
+    "runtime", "vendor", "data", "staticfiles", "media", "logs",
 }
 
 CONNECT_MODULES = {
     "sqlite3", "pymysql", "psycopg2", "psycopg", "mysql.connector",
 }
+# 数据库游标/连接的常见变量名，只有这些对象上的 execute 才按裸 SQL 处理
+DB_OBJECT_NAMES = {"cursor", "cur", "con", "conn", "connection", "db"}
+DB_EXEC_METHODS = {"execute", "executemany", "executescript"}
+SQL_PREFIXES = (
+    "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "DROP ",
+    "ALTER ", "REPLACE ", "WITH ", "PRAGMA ",
+)
 
 REAL_IP = "common.middleware.real_ip.RealIPMiddleware"
 AUDITLOG_MW = "auditlog.middleware.AuditlogMiddleware"
@@ -93,42 +98,6 @@ class Report:
         if self.warns:
             return "COMPLIANT_WITH_NOTES"
         return "COMPLIANT"
-
-
-# --------------------------------------------------------------------------
-# 布局探测：区分「模板子目录布局」与「项目根即 Django 根」的存量项目
-# --------------------------------------------------------------------------
-LAYOUT_DJANGO_DIR = "django-dir"
-LAYOUT_FLAT = "flat"
-
-
-def detect_layout(root: Path) -> tuple[Path, str]:
-    """返回 (源码根, 布局名)。
-
-    只认显式标志，不做模糊猜测：
-      - root/django/manage.py 存在 -> 子目录布局（模板默认）
-      - root/manage.py 存在         -> 根布局（存量项目）
-      - 都不存在                    -> 回落到 django/ 子目录，保持原有 FAIL 行为
-    """
-    if (root / "django" / "manage.py").exists():
-        return root / "django", LAYOUT_DJANGO_DIR
-    if (root / "manage.py").exists():
-        return root, LAYOUT_FLAT
-    return root / "django", LAYOUT_DJANGO_DIR
-
-
-def django_code_prefixes(root: Path) -> set[str]:
-    """外部边界不得落在这些位置：它们属于 Django 进程自己的代码。"""
-    src_root, layout = detect_layout(root)
-    if layout == LAYOUT_DJANGO_DIR:
-        return {"django"}
-    prefixes = {"manage.py", "config", "common"}
-    for entry in src_root.iterdir():
-        if entry.is_dir() and (
-            (entry / "apps.py").exists() or (entry / "models.py").exists()
-        ):
-            prefixes.add(entry.name)
-    return prefixes
 
 
 # --------------------------------------------------------------------------
@@ -214,8 +183,8 @@ def dotted_name(node: ast.AST) -> str:
 
 
 def iter_python_files(root: Path) -> list[tuple[str, Path, ast.Module]]:
-    """遍历源码根下可扫描的 .py（项目根相对路径, 绝对路径, AST）。"""
-    src_root, _layout = detect_layout(root)
+    """遍历 django/ 下可扫描的 .py（项目根相对路径, 绝对路径, AST）。"""
+    src_root = root / "django"
     if not src_root.is_dir():
         return []
     files: list[tuple[str, Path, ast.Module]] = []
@@ -240,38 +209,78 @@ def is_test_file(rel: str) -> bool:
 # --------------------------------------------------------------------------
 # 专用 AST 扫描
 # --------------------------------------------------------------------------
+def _is_db_exec_call(node: ast.Call, method: str) -> bool:
+    """判断 execute/executemany/executescript 是否为数据库调用，避免误伤业务类。
+
+    executemany / executescript 是数据库 API 专有方法，直接命中。
+    execute 需要满足以下任一条件：
+      - 调用对象名属于游标/连接常见名（cursor / cur / con / conn / connection / db）
+      - 形如 *.cursor().execute(...)
+      - 第一个参数是 SQL 语句字面量
+    """
+    if method in ("executemany", "executescript"):
+        return True
+
+    head, _, _ = dotted_name(node.func).rpartition(".")
+    if head.rpartition(".")[2] in DB_OBJECT_NAMES:
+        return True
+
+    value = node.func.value
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "cursor"
+    ):
+        return True
+
+    first = node.args[0] if node.args else None
+    return (
+        isinstance(first, ast.Constant)
+        and isinstance(first.value, str)
+        and first.value.strip().upper().startswith(SQL_PREFIXES)
+    )
+
+
 def scan_raw_sql(root: Path) -> list[str]:
     """AST 判定 django/ 内的数据库连接/执行调用。
 
     命中规则：
       - <sqlite3|pymysql|psycopg2|psycopg|mysql.connector>.connect(...)
-      - 任意 *.execute(...)，除以下内置豁免：
-          * 第一个参数为以 PRAGMA 开头的字符串字面量（连接初始化）
-          * 源码根 config/urls.py 中参数为 'SELECT 1' 的健康检查
-    测试文件里的字符串常量与注释不会被当成 Call，因此不再误报。
+      - executemany / executescript 调用
+      - 游标/连接对象上的 execute，或第一个参数为 SQL 语句字面量的 execute
+    内置豁免严格按文件：
+      - django/common/apps.py 的 PRAGMA 连接初始化
+      - django/config/urls.py 的 SELECT 1 健康检查（大小写不敏感）
+    业务对象上的 runner.execute('install') 之类不算裸 SQL。
     """
-    src_root, _layout = detect_layout(root)
-    health_rel = (src_root / "config" / "urls.py").relative_to(root).as_posix()
+    apps_rel = "django/common/apps.py"
+    health_rel = "django/config/urls.py"
     hits: list[str] = []
     for rel, _path, tree in iter_python_files(root):
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
             full = dotted_name(node.func)
-            head, _, tail = full.rpartition(".")
-            if tail == "connect" and head in CONNECT_MODULES:
+            head, _, method = full.rpartition(".")
+
+            if method == "connect" and head in CONNECT_MODULES:
                 hits.append(f"{rel}:{node.lineno} ({full}())")
                 continue
-            if node.func.attr != "execute":
+            if method not in DB_EXEC_METHODS:
                 continue
+
             first = node.args[0] if node.args else None
+            sql = None
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                sql = first.value.strip()
-                if sql.upper().startswith("PRAGMA "):
+                sql = " ".join(first.value.split()).upper()
+            if sql is not None:
+                if sql.startswith("PRAGMA ") and rel == apps_rel:
                     continue
-                if rel == health_rel and sql == "SELECT 1":
+                if sql == "SELECT 1" and rel == health_rel:
                     continue
-            hits.append(f"{rel}:{node.lineno} (execute)")
+
+            if _is_db_exec_call(node, method):
+                hits.append(f"{rel}:{node.lineno} ({method})")
     return sorted(set(hits))
 
 
@@ -308,8 +317,7 @@ def scan_csrf_exempt(root: Path) -> list[str]:
 
 
 def has_orm_models(root: Path) -> bool:
-    src_root, _layout = detect_layout(root)
-    tree, _ = parse_python(src_root / "core" / "models.py")
+    tree, _ = parse_python(root / "django" / "core" / "models.py")
     if tree is None:
         return False
     for node in ast.walk(tree):
@@ -324,8 +332,7 @@ def has_orm_models(root: Path) -> bool:
 
 def check_urls_security(root: Path) -> bool:
     """urls.py 必须同时含 SELECT 1 健康检查与 staff_member_required 媒体视图。"""
-    src_root, _layout = detect_layout(root)
-    tree, _ = parse_python(src_root / "config" / "urls.py")
+    tree, _ = parse_python(root / "django" / "config" / "urls.py")
     if tree is None:
         return False
     has_select = any(
@@ -368,7 +375,6 @@ def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
         return ["external_boundaries 必须是数组"]
 
     required = ("path", "privilege", "reason", "interface")
-    code_prefixes = django_code_prefixes(root)
     for idx, item in enumerate(entries):
         if not isinstance(item, dict):
             problems.append(f"external_boundaries[{idx}] 必须是对象")
@@ -378,14 +384,19 @@ def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
                 problems.append(f"external_boundaries[{idx}].{field} 缺失或为空")
         path = item.get("path")
         if isinstance(path, str) and path.strip():
-            normalized = path.replace("\\", "/").lstrip("/")
-            head = Path(normalized).parts[0] if normalized else ""
-            if head in code_prefixes:
+            normalized = path.replace("\\", "/")
+            parts = Path(normalized).parts
+            if Path(path).is_absolute():
+                problems.append(f"external_boundaries[{idx}].path 必须是相对路径：{path}")
+            if ".." in parts:
+                problems.append(f"external_boundaries[{idx}].path 不得包含 ..：{path}")
+            stripped = normalized.lstrip("/")
+            if stripped == "django" or stripped.startswith("django/"):
                 problems.append(
-                    f"external_boundaries[{idx}].path 不得落在 Django 代码目录内：{path}"
+                    f"external_boundaries[{idx}].path 不得落在 django/ 内：{path}"
                 )
-            if not (root / path).exists():
-                problems.append(f"external_boundaries[{idx}].path 不存在：{path}")
+            if not (root / path).is_file():
+                problems.append(f"external_boundaries[{idx}].path 不存在或不是文件：{path}")
 
     if tier == 3:
         if not entries:
@@ -425,7 +436,7 @@ def check_project(root: Path) -> Report:
     tier = marker.get("tier") if marker.get("tier") in VALID_TIERS else 2
     report = Report(root, marker, tier)
 
-    src_root, _layout = detect_layout(root)
+    src_root = root / "django"
     settings_path = src_root / "config" / "settings.py"
     settings_tree, settings_source = parse_python(settings_path)
     apps = list_sequence(settings_tree, "INSTALLED_APPS") or []
@@ -435,11 +446,10 @@ def check_project(root: Path) -> Report:
     # ================= 第 1 层：底座强制统一 =================
     required_layout = ["manage.py", "config", "core", "common"]
     missing_layout = [p for p in required_layout if not (src_root / p).exists()]
-    layout_prefix = "" if src_root == root else f"{src_root.relative_to(root).as_posix()}/"
     report.check(
         not missing_layout, "FAIL", 1, "layout_django_dir",
         "保留标准 django/ 目录结构（manage.py / config / core / common）",
-        "缺失或改名：" + ", ".join(layout_prefix + p for p in missing_layout),
+        "缺失或改名：" + ", ".join("django/" + p for p in missing_layout),
     )
 
     wsgi_tree, wsgi_source = parse_python(src_root / "config" / "wsgi.py")

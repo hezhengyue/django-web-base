@@ -1,13 +1,16 @@
 # jobs/services/job_service.py
 
+import logging
 import threading
 
 from django.conf import settings
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from jobs.models import Job
 from jobs.models import JobLog
+
+logger = logging.getLogger(__name__)
 
 
 class JobService:
@@ -50,25 +53,34 @@ class JobService:
             JobService.execute_job(job.id)
             return
 
-        if not getattr(settings, 'STANDALONE', False):
-            from jobs.tasks import run_job
+        def launch():
+            # 事务提交后再派发，避免 Worker/线程在 create() 提交前读不到 Job
+            if not getattr(settings, 'STANDALONE', False):
+                from jobs.tasks import run_job
 
-            run_job.delay(job.id)
-            return
+                run_job.delay(job.id)
+                return
 
-        thread = threading.Thread(
-            target=JobService._run_in_thread,
-            args=(job.id,),
-            daemon=True,
-            name=f'job-{job.id}',
-        )
-        thread.start()
+            thread = threading.Thread(
+                target=JobService._run_in_thread,
+                args=(job.id,),
+                daemon=True,
+                name=f'job-{job.id}',
+            )
+            thread.start()
+
+        transaction.on_commit(launch)
 
     @staticmethod
     def _run_in_thread(job_id):
         close_old_connections()
         try:
-            JobService.execute_job(job_id)
+            try:
+                JobService.execute_job(job_id)
+            except Exception:
+                # execute_job 已把失败写进 Job / JobLog；这里只补日志，
+                # 不再向线程顶层裸抛未捕获异常栈
+                logger.exception('后台任务执行失败 job_id=%s', job_id)
         finally:
             close_old_connections()
 

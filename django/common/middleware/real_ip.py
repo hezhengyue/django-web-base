@@ -4,8 +4,9 @@ Docker 模式：Nginx 覆盖 X-Forwarded-For 为单个 $remote_addr，客户端�
              X-Forwarded-For 会被丢弃，因此只信任该头 + REMOTE_ADDR。
 裸机模式  ：默认直接读 REMOTE_ADDR，天然不可伪造；若前面有本机反代
              （TRUST_LOCAL_PROXY=True），仅当请求确实来自 127.0.0.1/::1 时
-             才从 X-Forwarded-For 取第一个合法值，其余情况一律剥离代理头。
-             这样 auditlog / Axes 不会记录伪造 IP，业务也无需自己写 client_ip()。
+             才从 X-Forwarded-For 取最右侧第一个合法 IP——反代用
+             $proxy_add_x_forwarded_for 时会把真实客户端 IP 追加在最右，
+             取最左会被客户端伪造的值绕过 Axes / 白名单。其余情况一律剥离代理头。
 """
 
 import ipaddress
@@ -21,13 +22,14 @@ PROXY_HEADERS = (
 )
 
 
-def _first_forwarded_for(value):
-    """取 X-Forwarded-For 最左侧的合法 IP，取不到返回 None。
+def _last_forwarded_for(value):
+    """取 X-Forwarded-For 最右侧的合法 IP，取不到返回 None。
 
-    必须做合法性校验：转发头来自本机反代，但值本身仍可能是畸形或伪造的，
-    直接写回 REMOTE_ADDR 会污染 Axes / auditlog。
+    本机反代用 $proxy_add_x_forwarded_for 时，真实客户端 IP 是反代追加的
+    最后一段；左侧各段是客户端可伪造的值，必须从右往左取。
+    仍做合法性校验，避免畸形值写回 REMOTE_ADDR 污染 Axes / auditlog。
     """
-    for candidate in (value or '').split(','):
+    for candidate in reversed((value or '').split(',')):
         candidate = candidate.strip()
         if not candidate:
             continue
@@ -49,7 +51,7 @@ class RealIPMiddleware(MiddlewareMixin):
             # 只有来自本机反代（回环地址）的请求才允许读转发头；
             # 公网客户端即使伪造 X-Forwarded-For 也走不到这个分支。
             if trust_local and remote_addr in ('127.0.0.1', '::1'):
-                ip = _first_forwarded_for(request.META.get('HTTP_X_FORWARDED_FOR'))
+                ip = _last_forwarded_for(request.META.get('HTTP_X_FORWARDED_FOR'))
             # 无论是否采信，都清空全部代理头，避免下游插件绕过 REMOTE_ADDR。
             for header in PROXY_HEADERS:
                 request.META.pop(header, None)

@@ -32,14 +32,28 @@ def job_detail(request, job_id):
 
 @staff_member_required
 def job_logs(request, job_id):
-    """任务日志增量轮询：?after_id=<int> 只返回该 ID 之后的日志。"""
+    """任务日志增量轮询：?after_id=<int> 只返回该 ID 之后的日志。
+
+    ?limit= 控制单页条数（默认 500，上限 2000），响应带 has_more，
+    避免一次拉全量日志撑爆内存与响应体。
+    """
     job = get_object_or_404(Job, id=job_id)
-    queryset = job.logs.all()
+    queryset = job.logs.all().order_by('id')
 
     after_id = request.GET.get('after_id')
     if after_id is not None and after_id.isdigit():
         queryset = queryset.filter(id__gt=int(after_id))
 
+    try:
+        limit = int(request.GET.get('limit', 500))
+    except (TypeError, ValueError):
+        limit = 500
+    if limit < 1:
+        limit = 500
+    limit = min(limit, 2000)
+
+    rows = list(queryset[:limit + 1])
+    has_more = len(rows) > limit
     logs = [
         {
             'id': log.id,
@@ -47,6 +61,6 @@ def job_logs(request, job_id):
             'message': log.message,
             'created_at': _iso(log.created_at),
         }
-        for log in queryset
+        for log in rows[:limit]
     ]
-    return JsonResponse({'job_id': job.id, 'logs': logs})
+    return JsonResponse({'job_id': job.id, 'logs': logs, 'has_more': has_more})

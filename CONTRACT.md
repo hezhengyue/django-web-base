@@ -18,7 +18,7 @@
 
 | 编号 | 约束 | 机器判定 |
 | --- | --- | --- |
-| `layout_django_dir` | 保留标准目录结构 | 源码根下 `manage.py`、`config/`、`core/`、`common/` 均存在；源码根默认为 `django/`，项目根存在 `manage.py` 时即为项目根；禁止把 app 摊平而缺 `config/`、`core/`、`common/` |
+| `layout_django_dir` | 保留标准目录结构 | 只认标准 `django/` 子目录：`django/manage.py`、`django/config/`、`django/core/`、`django/common/` 均存在；禁止平铺到项目根或改名 core app |
 | `entry_wsgi` | 统一入口 `config.wsgi:application` | `django/config/wsgi.py` 存在、AST 可解析，模块级定义 `application = get_wsgi_application()` |
 | `settings_parse` | 配置可被静态解析 | `django/config/settings.py` 存在且 AST 可解析 |
 | `auth_user_model` | 用户模型固定在 `core.User` | settings 模块级显式 `AUTH_USER_MODEL = 'core.User'`；业务附属账号另建业务 App 模型，不得替换 `core.User` |
@@ -34,7 +34,7 @@
 | `secret_key_literal` | 密钥不硬编码 | settings 存在 `SECRET_KEY` 赋值且不是 `django-insecure...` 字面量 |
 | `health_and_media_urls` | 健康检查与媒体鉴权就位 | `django/config/urls.py` 存在含 `SELECT 1` 字面量的函数，且引用 `staff_member_required` 视图 |
 | `orm_and_migrations` | 数据访问走 ORM | `django/core/models.py` 使用 Django ORM 模型，`django/` 下存在 `migrations/0*.py` |
-| `no_raw_sql_in_django` | Web 进程内禁止裸 SQL | `django/` 内不得调用 `sqlite3/pymysql/psycopg2/psycopg/mysql.connector` 的 `connect()`，也不得调用 `*.execute()`；AST 判定，内置豁免 `django/config/urls.py` 的 `SELECT 1` 与 `django/common/apps.py` 的 `PRAGMA` 初始化；**不提供业务白名单** |
+| `no_raw_sql_in_django` | Web 进程内禁止裸 SQL | `django/` 内不得调用 `sqlite3/pymysql/psycopg2/psycopg/mysql.connector` 的 `connect()`；不得调用 `executemany` / `executescript`；游标/连接对象上的 `execute` 或首参为 SQL 语句字面量的 `execute` 同样禁止（业务对象的 `runner.execute('install')` 不算）。AST 判定，内置豁免**仅限** `django/config/urls.py` 的 `SELECT 1` 与 `django/common/apps.py` 的 `PRAGMA` 初始化；**不提供业务白名单** |
 | `contract_marker` | 契约登记合法 | 项目根 `.contract.json` 合法，`contract == "v2"`，`tier` 属于 1/2/3 |
 
 自己写登录、自己起 server、改目录结构、在 `django/` 内直连数据库 —— 一律不合规。
@@ -55,12 +55,12 @@
 
 | 字段 | 含义 |
 | --- | --- |
-| `path` | 相对项目根路径，不得以 `django/` 开头，且文件必须存在 |
+| `path` | 相对项目根路径，不得以 `django/` 开头、不得包含 `..`，且必须是真实存在的文件（不是仅登记目录名） |
 | `privilege` | 运行特权，如 `root` / `daemon` / `unprivileged` |
 | `reason` | 为何不能进 Django 进程 |
 | `interface` | 与 Django 的通信方式 |
 
-声明 `tier: 3` 但 `external_boundaries` 为空、缺必填字段、`notes` 为空，或登记路径落在 `django/` 内部 / 路径不存在 —— 记 WARN（`--strict` 下退出码 1）。非 tier 3 项目登记了非法条目同样记 WARN。
+声明 `tier: 3` 但 `external_boundaries` 为空、缺必填字段、`notes` 为空，或登记路径为绝对路径、含 `..`、落在 `django/` 内部、不存在或只是目录 —— 记 WARN（`--strict` 下退出码 1）。非 tier 3 项目登记了非法条目同样记 WARN。
 
 ## 使用
 

@@ -165,12 +165,12 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ```bash
 JobService.create(job_type, name, payload)   # 统一创建任务
-JobService.dispatch(job)                     # Docker 走 Celery；裸机走 daemon 线程，不阻塞请求
+JobService.dispatch(job)                     # 事务提交后派发：Docker 走 Celery；裸机走 daemon 线程
 GET /jobs/<id>/                              # staff：进度详情，含 started_at/finished_at/updated_at
-GET /jobs/<id>/logs/?after_id=<int>          # staff：增量拉取日志，前端轮询用
+GET /jobs/<id>/logs/?after_id=<int>&limit=500  # staff：增量拉取，上限 2000，响应带 has_more
 ```
 
-裸机线程在 SQLite 连接上显式 `close_old_connections()`；单测可用 `JOBS_SYNC_IN_TESTS=true` 让 `dispatch` 同步执行。
+派发用 `transaction.on_commit` 包裹，避免 Worker 在 `create()` 提交前读不到 Job；裸机线程显式 `close_old_connections()` 且异常只记日志，不向线程顶层裸抛；单测可用 `JOBS_SYNC_IN_TESTS=true` 让 `dispatch` 同步执行。
 
 验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
 
