@@ -12,9 +12,15 @@ from django.db import connection
 from django.views.static import serve as static_serve
 
 def health_check(request):
-    """健康检查端点：同时检查 Web 与数据库连通性。"""
+    """健康检查端点：检查 Web 与数据库真实连通性。
+
+    不能用 connection.ensure_connection() 单独判断：它只确认连接对象存在，
+    对已建立但后端已停的连接仍返回成功，导致 DB 挂了却报 healthy。
+    这里执行 SELECT 1 强制一次网络往返，失败即判定不可用。
+    """
     try:
-        connection.ensure_connection()
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT 1')
         db_ok = True
     except Exception:
         db_ok = False

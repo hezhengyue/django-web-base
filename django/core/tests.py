@@ -13,7 +13,7 @@ from django.http import Http404
 from django.test import RequestFactory, TestCase, override_settings
 
 from common.email.password import generate_secure_password, send_temp_password_email
-from config.urls import media_download
+from config.urls import health_check, media_download
 
 
 class EmailTest(TestCase):
@@ -104,6 +104,25 @@ class RuntimeConfigTest(TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), '3 10')
+
+
+class HealthCheckTest(TestCase):
+    """健康检查必须执行真实查询；缓存连接不能冒充 DB 可用。"""
+
+    def test_healthy_when_query_ok(self):
+        request = RequestFactory().get('/health/')
+        response = health_check(request)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'"database": "ok"', response.content)
+
+    def test_unhealthy_when_db_unavailable(self):
+        request = RequestFactory().get('/health/')
+        # 没有真实 DB 故障也能验证：cursor() 抛错即判定 unavailable。
+        with patch('config.urls.connection') as mock_conn:
+            mock_conn.cursor.side_effect = Exception('db down')
+            response = health_check(request)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(b'"database": "unavailable"', response.content)
 
 
 class MediaDownloadTest(TestCase):
