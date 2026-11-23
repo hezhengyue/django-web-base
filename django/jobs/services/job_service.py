@@ -70,7 +70,7 @@ class JobService:
 
     @staticmethod
     def dispatch(job: Job, sync=None):
-        """把任务交给执行器：Docker 走 Celery，裸机走 daemon 线程。
+        """把任务交给执行器：Docker 走 Celery，裸机走有界 ThreadPoolExecutor（非 daemon）。
 
         裸机不直接同步执行，避免长任务阻塞 HTTP 请求；线程内显式管理
         SQLite 连接生命周期。测试可用 sync=True 或 JOBS_SYNC_IN_TESTS

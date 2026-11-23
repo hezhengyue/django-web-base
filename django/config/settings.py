@@ -64,6 +64,7 @@ def _ensure_dir(path, label):
 
 # ===================== 🌟 运行模式开关 =====================
 SECRET_KEY = env('SECRET_KEY', default='')
+DJANGO_ADMIN_PASSWORD = env('DJANGO_ADMIN_PASSWORD', default='')
 DEBUG = env.bool('DEBUG', default=False)
 STANDALONE = env.bool('STANDALONE', default=False)
 # 容器内检测仅作参考；STANDALONE 显式开启时一律按裸机模式处理
@@ -497,15 +498,33 @@ else:
 
 
 # ===================== 🛡️ 生产环境启动拦截 =====================
+def _is_placeholder(value):
+    """示例 .env 中的占位符一律视为未配置（低成本判定，不引入密钥管理组件）。"""
+    return not value or 'CHANGE_ME' in value.upper() or value.startswith('django-insecure')
+
+
 if not DEBUG:
-    if not SECRET_KEY or SECRET_KEY.startswith('django-insecure'):
-        raise ImproperlyConfigured('生产环境 SECRET_KEY 必须更换且不能为空！')
+    if _is_placeholder(SECRET_KEY):
+        raise ImproperlyConfigured(
+            '生产环境 SECRET_KEY 必须替换为独立随机值，禁止空值 / django-insecure 前缀 / CHANGE_ME 占位符！'
+        )
+    if DJANGO_ADMIN_PASSWORD and _is_placeholder(DJANGO_ADMIN_PASSWORD):
+        raise ImproperlyConfigured(
+            '生产环境 DJANGO_ADMIN_PASSWORD 禁止 CHANGE_ME 占位符；'
+            '留空表示不自动创建超级用户，请用 ./start.sh superuser 手动创建。'
+        )
     if '*' in ALLOWED_HOSTS:
         raise ImproperlyConfigured('生产环境 ALLOWED_HOSTS 禁止使用 * ！')
     if not STANDALONE:
-        if POSTGRES_PASSWORD == 'Postgres1234' or REDIS_PASSWORD == 'Redis1234':
+        if (
+            _is_placeholder(POSTGRES_PASSWORD)
+            or _is_placeholder(REDIS_PASSWORD)
+            or POSTGRES_PASSWORD == 'Postgres1234'
+            or REDIS_PASSWORD == 'Redis1234'
+        ):
             raise ImproperlyConfigured(
-                '生产环境禁止使用默认弱口令 Postgres1234 / Redis1234，请先修改 .env！'
+                '生产环境 POSTGRES_PASSWORD / REDIS_PASSWORD 禁止使用 '
+                'CHANGE_ME 占位符或默认弱口令 Postgres1234 / Redis1234，请先修改 .env！'
             )
     if not USE_HTTPS:
         warnings.warn(

@@ -2,8 +2,6 @@
 
 所有进入 changes / extra 的数据都要经过这里，避免密码、Token、Cookie 落库。
 """
-import json
-
 SENSITIVE_KEYWORDS = (
     'password', 'passwd', 'pwd', 'token', 'secret', 'cookie',
     'session', 'csrf', 'authorization', 'api_key', 'apikey', 'access_key',
@@ -57,16 +55,13 @@ def sanitize_changes(changes, exclude_fields=()):
 
 
 def serialize_value(value):
-    """把任意字段值转成 JSONField 可存的字符串。"""
-    if value is None:
-        return ''
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (int, float, bool)):
-        return str(value)
-    if isinstance(value, (list, dict)):
-        return json.dumps(value, ensure_ascii=False, default=str)
-    return str(value)
+    """字段值入库前统一递归脱敏，保留 JSON 结构。
+
+    不能再先把 dict/list json.dumps 成字符串：那样 JSON 内部的 password / token
+    键会逃过 sanitize_value 的递归识别。这里直接复用 sanitize_value，字典仍是
+    字典、列表仍是列表、敏感键递归打码、None 保留为 None。
+    """
+    return sanitize_value(value)
 
 
 def _field_of(obj, name):

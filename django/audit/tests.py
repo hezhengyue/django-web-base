@@ -20,7 +20,7 @@ from audit.middleware import AuditContextMiddleware, get_current_request
 from audit.models import AuditLog, AuditLogImmutable
 from audit.services import audit_log, export_audit_csv, query_audit_logs
 from audit.tasks import clean_old_audit_logs
-from audit.utils import model_to_changes, sanitize_changes, sanitize_value
+from audit.utils import model_to_changes, sanitize_changes, sanitize_value, serialize_value
 
 
 class AuditLogServiceTest(TestCase):
@@ -112,6 +112,45 @@ class AuditLogServiceTest(TestCase):
         self.assertIn('phone', changes)
         self.assertNotIn('password', changes)
         self.assertNotIn('last_login', changes)
+
+    def test_serialize_value_keeps_json_structure_and_masks_nested_secrets(self):
+        """JSONField 内的 password / token 键必须递归脱敏，不能先 json.dumps 逃逸。"""
+        value = {
+            'username': 'admin',
+            'password': '123456',
+            'nested': {'api_token': 'abcdef', 'level': 2},
+            'items': [{'secret': 's3cr3t'}, 'plain'],
+            'missing': None,
+        }
+        result = serialize_value(value)
+        # 结构保留：字典仍是字典，列表仍是列表，数字/None 原样。
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result['username'], 'admin')
+        self.assertEqual(result['nested']['level'], 2)
+        self.assertIsNone(result['missing'])
+        self.assertIsInstance(result['items'], list)
+        # 嵌套敏感键全部打码，明文不残留。
+        self.assertEqual(result['password'], '***')
+        self.assertEqual(result['nested']['api_token'], '***')
+        self.assertEqual(result['items'][0]['secret'], '***')
+        self.assertNotIn('123456', str(result))
+        self.assertNotIn('abcdef', str(result))
+        self.assertNotIn('s3cr3t', str(result))
+
+    def test_audit_log_masks_nested_json_changes(self):
+        """走统一入口写入的 changes 中，嵌套 JSON 敏感值不留明文。"""
+        entry = audit_log(
+            action='update', module='测试',
+            changes={'profile': {
+                'old': {'password': 'oldpass', 'city': 'bj'},
+                'new': {'password': 'newpass', 'city': 'sh'},
+            }},
+        )
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.changes['profile']['old']['password'], '***')
+        self.assertEqual(entry.changes['profile']['new']['password'], '***')
+        self.assertNotIn('oldpass', str(entry.changes))
+        self.assertNotIn('newpass', str(entry.changes))
 
     def test_admin_list_display_and_permissions(self):
         model_admin = AuditLogAdmin(AuditLog, admin.site)
@@ -317,7 +356,8 @@ class AuditSignalTest(TestCase):
 
     def test_login_logout_failed_signals(self):
         user_logged_in.send(sender=self.__class__, request=self.request, user=self.user)
-        self.assertTrue(AuditLog.objects.filter(action='login').exists())
+        login_log = AuditLog.objects.get(action='login')
+        self.assertEqual(login_log.actor_name, 'dave')
 
         user_logged_out.send(sender=self.__class__, request=self.request, user=self.user)
         self.assertTrue(AuditLog.objects.filter(action='logout').exists())
@@ -476,3 +516,15 @@ class CleanOldAuditLogsTest(TestCase):
             action='old', created_at=timezone.now() - timedelta(days=60)
         )
         self.assertEqual(clean_old_audit_logs(), 1)
+
+    def test_rollback_when_audit_marker_fails(self):
+        """留痕写入失败时删除必须回滚，不留下「日志已删但无清理记录」。"""
+        AuditLog.objects.create(
+            action='old', created_at=timezone.now() - timedelta(days=200)
+        )
+        self.assertTrue(AuditLog.objects.filter(action='old').exists())
+        with patch('audit.services.audit_log', return_value=None):
+            with self.assertRaises(RuntimeError):
+                AuditLog.objects.expire_audit_logs(days=180)
+        # 事务回滚后旧记录仍在。
+        self.assertTrue(AuditLog.objects.filter(action='old').exists())

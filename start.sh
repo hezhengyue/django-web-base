@@ -146,7 +146,7 @@ case "${1:-help}" in
     dev:sync)
         prepare_docker_env
         enter_local_env
-        run_migrations
+        make_migrations
         ;;
 
     # =========================================================

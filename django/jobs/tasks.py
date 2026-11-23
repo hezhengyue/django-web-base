@@ -1,6 +1,6 @@
 # jobs/tasks.py
 # Celery 任务只做薄包装，执行逻辑集中在 JobService.execute_job，
-# 供 Docker Worker 与裸机 daemon 线程共用。
+# 供 Docker Worker 与裸机有界 ThreadPoolExecutor（非 daemon）共用。
 
 from celery import shared_task
 

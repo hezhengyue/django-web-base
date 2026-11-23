@@ -2,7 +2,7 @@ import uuid
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 
@@ -45,16 +45,20 @@ class AuditLogQuerySet(models.QuerySet):
                 raise ValueError('审计保留天数 days 不能为负数')
             before = timezone.now() - timedelta(days=days)
         qs = self.filter(created_at__lt=before).exclude(action='audit.expire')
-        # 直接调父类实现，绕过子类 future 的 delete 拦截。
-        deleted, _ = models.QuerySet.delete(qs)
+        # 删除与留痕放在同一事务：留痕失败时回滚删除，避免出现「日志已删但无清理记录」。
+        with transaction.atomic():
+            # 直接调父类实现，绕过子类 future 的 delete 拦截。
+            deleted, _ = models.QuerySet.delete(qs)
 
-        # 局部导入避免 services -> models 循环导入。
-        from .services import audit_log
-        audit_log(
-            action='audit.expire', module='审计',
-            message=f'清理 {deleted} 条 {before:%Y-%m-%d %H:%M} 之前的审计记录',
-            extra={'deleted': deleted, 'before': before.isoformat()},
-        )
+            # 局部导入避免 services -> models 循环导入。
+            from .services import audit_log
+            entry = audit_log(
+                action='audit.expire', module='审计',
+                message=f'清理 {deleted} 条 {before:%Y-%m-%d %H:%M} 之前的审计记录',
+                extra={'deleted': deleted, 'before': before.isoformat()},
+            )
+            if entry is None:
+                raise RuntimeError('审计清理留痕失败，已回滚本次清理')
         return deleted
 
 

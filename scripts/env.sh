@@ -14,7 +14,8 @@ ensure_env() {
 
     if [[ -f "$BASE_DIR/.env.example" ]]; then
         cp "$BASE_DIR/.env.example" "$BASE_DIR/.env"
-        log_warn "已自动创建 .env（请按实际环境修改）"
+        log_warn "已自动创建 .env，其中 SECRET_KEY / 各类密码均为 CHANGE_ME 占位符"
+        log_warn "生产启动前必须替换全部占位符，否则 settings.py 会直接拒绝启动"
     else
         log_error "缺少 .env 文件"
         exit 1

@@ -160,7 +160,6 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       - ./nginx/ssl:/etc/nginx/ssl:ro
       - static_volume:/app/staticfiles:ro
-      - nginx_logs:/var/log/nginx
     depends_on:
       web:
         condition: service_healthy
@@ -181,7 +180,6 @@ volumes:
   logs_volume:
   redis_volume:
   postgres_volume:
-  nginx_logs:
 
 networks:
   django-net:

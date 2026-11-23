@@ -166,7 +166,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ```bash
 JobService.create(job_type, name, payload)   # 统一创建任务
-JobService.dispatch(job)                     # 事务提交后派发：Docker 走 Celery；裸机走 daemon 线程
+JobService.dispatch(job)                     # 事务提交后派发：Docker 走 Celery；裸机走有界 ThreadPoolExecutor（非 daemon）
 GET /jobs/<id>/                              # staff：进度详情，含 started_at/finished_at/updated_at
 GET /jobs/<id>/logs/?after_id=<int>&limit=500  # staff：增量拉取，上限 2000，响应带 has_more
 ```

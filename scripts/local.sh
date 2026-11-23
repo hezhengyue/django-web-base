@@ -55,7 +55,7 @@ run_local_dev() {
     PIP install -q -r requirements.txt
     PIP install -q watchdog
 
-    run_migrations
+    make_migrations
     ensure_superuser
 
     echo ""
