@@ -2,8 +2,7 @@
 
 import time
 
-from django.conf import settings
-from django.core.mail import send_mail
+from common.email.sender import send_email_message
 
 from jobs.handlers.base import BaseHandler
 
@@ -25,11 +24,10 @@ class MailHandler(BaseHandler):
 
             self.log(f'正在处理第 {i + 1} 封邮件')
 
-        # 模拟发送
-        send_mail(
+        # 模拟发送：统一走 common.email.sender，不在此重复底层发信逻辑
+        send_email_message(
             subject='测试邮件',
             message='这是一个测试任务邮件',
-            from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[
                 'test@example.com'  # RFC 2606 保留域名，不会误发到真实公网
             ],
