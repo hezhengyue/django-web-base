@@ -11,7 +11,7 @@
 
 两种模式共用：Django Auth、原生 Django Admin、django-axes 防爆破、独立 `audit` app 统一审计、任务中心。不引入第三方 Admin UI / 导入导出 / 审计插件。
 
-派生项目按 [CONTRACT.md](CONTRACT.md) 的分层契约对齐，并用 `./start.sh contract:check` 自检；本模板自身登记为第 2 层标杆。
+派生项目按 [CONTRACT.md](CONTRACT.md) 的分层契约对齐，并用 `./start.sh contract:check` 自检；本模板自身登记为第 2 层标杆。前端接入约定见 [FRONTEND.md](FRONTEND.md)（底座不绑定技术栈，原生 Admin 为默认前端）。
 
 ---
 
