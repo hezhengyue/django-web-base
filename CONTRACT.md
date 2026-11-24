@@ -1,4 +1,4 @@
-# django-web-base 接入契约 v2.3
+# django-web-base 接入契约 v3.0.0
 
 凡从本模板派生的 Django 项目，均按本文件对齐。`./start.sh contract:check` 是它的机器可读形式；文档与检查器输出不一致时，以检查器为准。
 
@@ -18,10 +18,10 @@
 
 | 编号 | 约束 | 机器判定 |
 | --- | --- | --- |
-| `layout_django_dir` | 保留标准目录结构 | 只认标准 `django/` 子目录：`django/manage.py`、`django/config/`、`django/core/`、`django/common/` 均存在；禁止平铺到项目根或改名 core app |
+| `layout_django_dir` | 保留标准目录结构 | 只认标准 `django/` 子目录：`django/manage.py`、`django/config/`、`django/accounts/`、`django/common/`、`django/audit/`、`django/jobs/` 均存在；禁止平铺到项目根或改名 accounts app |
 | `entry_wsgi` | 统一入口 `config.wsgi:application` | `django/config/wsgi.py` 存在、AST 可解析，模块级定义 `application = get_wsgi_application()` |
 | `settings_parse` | 配置可被静态解析 | `django/config/settings.py` 存在且 AST 可解析 |
-| `auth_user_model` | 用户模型固定在 `core.User` | settings 模块级显式 `AUTH_USER_MODEL = 'core.User'`；业务附属账号另建业务 App 模型，不得替换 `core.User` |
+| `auth_user_model` | 用户模型固定在 `accounts.User` | settings 模块级显式 `AUTH_USER_MODEL = 'accounts.User'`；业务附属账号另建业务 App 模型，不得替换 `accounts.User` |
 | `auth_app` / `auth_middleware` | Django Auth 是唯一认证体系 | `django.contrib.auth` 在 INSTALLED_APPS，`AuthenticationMiddleware` 在 MIDDLEWARE |
 | `admin_app` | Admin 纳入底座 | `django.contrib.admin` 在 INSTALLED_APPS（由 v1 第 2 层升格） |
 | `audit_app` / `audit_service` | 统一审计纳入底座 | `audit.apps.AuditConfig` 在 INSTALLED_APPS，`django/audit/models.py` 定义 `AuditLog`、`django/audit/services.py` 定义 `audit_log()`；禁止第三方审计插件 |
@@ -35,9 +35,13 @@
 | `login_url` | 登录跳转显式声明 | settings 模块级显式给 `LOGIN_URL` 赋值 |
 | `secret_key_literal` | 密钥不硬编码 | settings 存在 `SECRET_KEY` 赋值且不是 `django-insecure...` 字面量 |
 | `health_and_media_urls` | 健康检查与媒体鉴权就位 | `django/config/urls.py` 存在含 `SELECT 1` 字面量的函数，且引用 `staff_member_required` 视图 |
-| `orm_and_migrations` | 数据访问走 ORM | `django/core/models.py` 使用 Django ORM 模型，`django/` 下存在 `migrations/0*.py` |
+| `orm_and_migrations` | 数据访问走 ORM | `django/accounts/models.py` 使用 Django ORM 模型，`django/` 下存在 `migrations/0*.py` |
 | `no_raw_sql_in_django` | Web 进程内禁止裸 SQL | `django/` 内不得调用 `sqlite3/pymysql/psycopg2/psycopg/mysql.connector` 的 `connect()`；不得调用 `executemany` / `executescript`；游标/连接对象上的 `execute` 或首参为 SQL 语句字面量的 `execute` 同样禁止；ORM 逃生舱 `RawSQL()` / `expressions.RawSQL()` 也禁止；`.raw()` / `.extra()` 仅在 ORM 形态（`objects` / `_default_manager` / `qs` / `queryset` 链、SQL 字面量首参、`extra(select=.../where=.../tables=...)` 等）命中（`client.raw()`、`parser.extra()` 等普通业务方法不算）。AST 判定，内置豁免**仅限** `django/config/urls.py` 的 `SELECT 1` 与 `django/common/apps.py` 的 `PRAGMA` 初始化；**不提供业务白名单** |
-| `contract_marker` | 契约登记合法 | 项目根 `.contract.json` 合法，`contract == "v2.3"`，`tier` 属于 1/2/3 |
+| `contract_marker` | 契约登记合法 | 项目根 `.contract.json` 合法，`contract == "v3.0.0"`，`tier` 属于 1/2/3 |
+| `config_no_business_modules` | config 只做装配 | `django/config/` 下不得出现 `models.py` / `services.py` |
+| `self_app_config_paths` | 自研 App 完整路径 | `BASE_APPS` / `BUSINESS_APPS` 中的自研 App 一律写完整 `AppConfig` 路径，禁止裸标签 |
+| `jobs_admin_template_home` | jobs 模板归位 | jobs 专属 Admin 模板位于 `django/jobs/templates/admin/jobs/`，不得留在全局 `django/templates/admin/jobs/` |
+| `no_reverse_business_import` | 平台不反向依赖业务 | `common/` / `audit/` / `jobs/` 不得 import 业务 App（L3），跨层只能业务单向依赖平台 |
 
 自己写登录、自己起 server、改目录结构、在 `django/` 内直连数据库 —— 一律不合规。
 
@@ -45,7 +49,7 @@
 
 只报告「已用/未用」，不拦截交付：`jobs_app`、`dual_mode`、`tests`。
 
-**启用同类能力时必须复用底座模块，禁止自造轮子**：任务走 `jobs` + `JobService.dispatch`，邮件走 `common.email`，IP 统一用 `common.utils.ip.get_client_ip`，审计走独立 `audit` app 的 `audit.services.audit_log()`。此项是设计条款，检查器只报告能力启用状态，不自动判定是否自造轮子。
+**启用同类能力时必须复用底座模块，禁止自造轮子**：可观测/可重试的业务任务走 `jobs` + `JobService.dispatch`，轻量系统级异步用普通 `tasks.py`；底层发信走 `common.email.sender.send_email_message()`，账户密码邮件业务走 `accounts.emails` / `accounts.tasks`，IP 统一用 `common.utils.ip.get_client_ip`，审计走独立 `audit` app 的 `audit.services.audit_log()`。此项是设计条款，检查器只报告能力启用状态，不自动判定是否自造轮子。
 
 `csrf_exempt_usage` 是 WARN 项：扫描 `django/` 内非测试文件的 `csrf_exempt` 装饰器/调用，出现即提醒改用标准 CSRF（如通过 `CSRF_HEADER_NAME` 对齐既有前端），`--strict` 下退出码 1。
 
@@ -79,7 +83,7 @@
 
 ```json
 {
-  "contract": "v2.3",
+  "contract": "v3.0.0",
   "tier": 2,
   "project": "django-web-base",
   "role": "reference",
@@ -92,4 +96,4 @@ v1 的 `raw_sql_allowlist` 已取消：`django/` 内裸 SQL 一律 FAIL，只有
 
 ## 版本演进
 
-`contract` 值与本文件头部版本一致。**新增或收紧检查项升次版本**（v1 → v2 → v2.1 → v2.2 → v2.3），已登记项目不会因模板升级被静默判为不合规；措辞与示例修正不升版本。v2.3 收紧了 `RawSQL` 属性链与审计链式删除检测，同时修正 `.raw()` / `.extra()` 对普通业务方法的误报。
+`contract` 值与本文件头部版本一致。**新增或收紧检查项升版本**（v1 → v2 → v2.1 → v2.2 → v2.3 → v3.0.0），已登记项目不会因模板升级被静默判为不合规；措辞与示例修正不升版本。v3.0.0 将用户模块 `core` 更名为 `accounts`（表名 `accounts_user`），`AUTH_USER_MODEL` 改为 `accounts.User`，`INSTALLED_APPS` 改为四段式分组并要求自研 App 使用完整 `AppConfig` 路径，新增 config 无业务模块、自研 App 完整路径、jobs 模板归位、平台层不反向依赖业务四项结构门禁（第 1 层由 24 项增至 28 项）。目录分层与 App 接入的软约定见 `docs/PROJECT_STRUCTURE.md`、`docs/DJANGO_APP_GUIDE.md`、`docs/CODING_STANDARDS.md`。

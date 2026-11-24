@@ -138,7 +138,7 @@ IPWARE_HEADER_ORDER = ('REMOTE_ADDR',) if STANDALONE else ('HTTP_X_FORWARDED_FOR
 IPWARE_PROXY_COUNT = 0
 AXES_IPWARE_META_PRECEDENCE_ORDER = list(IPWARE_HEADER_ORDER)
 
-AUTH_USER_MODEL = 'core.User'
+AUTH_USER_MODEL = 'accounts.User'
 # 模板只有 admin，没有 Django 默认的 accounts/profile 页面。
 # 不设置 LOGIN_REDIRECT_URL 会导致登录成功后跳到 /accounts/profile/ 404。
 LOGIN_URL = '/admin/login/'
@@ -147,23 +147,35 @@ LOGOUT_REDIRECT_URL = '/admin/login/'
 
 
 # ===================== 📦 应用与中间件 =====================
-INSTALLED_APPS = [
+# 四段式显式分组：自研 App 一律使用完整 AppConfig 路径，禁止裸 app 标签。
+# 依赖方向见 docs/PROJECT_STRUCTURE.md（L0 配置 → L1 基础设施 → L2 平台 → L3 业务）。
+DJANGO_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'core',
-    'common.apps.CommonConfig',
-    'jobs',
-    'audit.apps.AuditConfig',
-    'axes',
 ]
 
+THIRD_PARTY_APPS = [
+    'axes',
+]
 # django_celery_beat 只在 Docker 全家桶模式注册；裸机模式不暴露定时任务菜单
 if not STANDALONE:
-    INSTALLED_APPS.append('django_celery_beat')
+    THIRD_PARTY_APPS.append('django_celery_beat')
+
+BASE_APPS = [
+    'accounts.apps.AccountsConfig',
+    'common.apps.CommonConfig',
+    'audit.apps.AuditConfig',
+    'jobs.apps.JobsConfig',
+]
+
+# 派生项目的业务 App 统一登记到这里（完整 AppConfig 路径），不要改上面四段。
+BUSINESS_APPS = []
+
+INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + BASE_APPS + BUSINESS_APPS
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
@@ -444,11 +456,11 @@ if not IN_DOCKER:
 if IN_DOCKER:
     _root_handlers = ['console']
     _django_handlers = ['console']
-    _core_handlers = ['console']
+    _accounts_handlers = ['console']
 else:
     _root_handlers = ['console', 'app_file', 'error_file']
     _django_handlers = ['console', 'django_file']
-    _core_handlers = ['console', 'app_file', 'error_file']
+    _accounts_handlers = ['console', 'app_file', 'error_file']
 
 LOGGING['root'] = {'handlers': _root_handlers, 'level': LOG_LEVEL}
 LOGGING['loggers'] = {
@@ -462,7 +474,7 @@ LOGGING['loggers'] = {
         'level': 'DEBUG' if DEBUG else 'CRITICAL',
         'propagate': False,
     },
-    'core': {'handlers': _core_handlers, 'level': 'DEBUG', 'propagate': False},
+    'accounts': {'handlers': _accounts_handlers, 'level': 'DEBUG', 'propagate': False},
 }
 
 

@@ -148,8 +148,8 @@ class JobViewPermissionTest(TestCase):
         User = get_user_model()
         self.job = Job.objects.create(job_type='mail', name='任务')
         JobLog.objects.create(job=self.job, level='info', message='第一条')
-        self.detail_url = reverse('job_detail', args=[self.job.id])
-        self.logs_url = reverse('job_logs', args=[self.job.id])
+        self.detail_url = reverse('jobs:job_detail', args=[self.job.id])
+        self.logs_url = reverse('jobs:job_logs', args=[self.job.id])
         self.normal = User.objects.create_user('viewer', password='pass12345')
 
     def test_anonymous_redirected_to_admin_login(self):

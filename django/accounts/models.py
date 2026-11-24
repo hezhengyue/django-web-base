@@ -1,4 +1,4 @@
-# core/models.py
+# accounts/models.py
 from django.contrib.auth.models import AbstractUser
 from django.db import models
 from django.core.validators import RegexValidator
@@ -19,7 +19,7 @@ class User(AbstractUser):
     class Meta:
         verbose_name = _('用户')
         verbose_name_plural = verbose_name
-        db_table = 'core_user'
+        db_table = 'accounts_user'
         ordering = ['-date_joined']
         indexes = [
             models.Index(fields=['phone']),

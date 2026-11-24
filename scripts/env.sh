@@ -6,7 +6,7 @@ SERVICES_FULL="db redis web nginx"
 SERVICES_ASYNC="celery celery-beat"
 SERVICES_DEV="db redis"
 
-APPS_LIST="core jobs"
+APPS_LIST="accounts jobs"
 PRIORITY_APP="${PRIORITY_APP:-${APPS_LIST%% *}}"
 
 ensure_env() {

@@ -40,7 +40,7 @@ class AuditLogServiceTest(TestCase):
         self.factory = RequestFactory()
 
     def _request(self, **extra):
-        request = self.factory.post('/admin/core/user/1/change/', **extra)
+        request = self.factory.post('/admin/accounts/user/1/change/', **extra)
         request.user = self.user
         request._real_ip = '203.0.113.9'
         request.META['REMOTE_ADDR'] = '203.0.113.9'
@@ -58,7 +58,7 @@ class AuditLogServiceTest(TestCase):
         self.assertEqual(entry.actor_name, 'alice')
         self.assertEqual(entry.remote_addr, '203.0.113.9')
         self.assertEqual(entry.request_id, 'req-001')
-        self.assertEqual(entry.object_type, 'core.User')
+        self.assertEqual(entry.object_type, 'accounts.User')
         self.assertEqual(entry.object_id, str(self.user.pk))
         self.assertEqual(entry.changes['phone']['new'], '139')
 
@@ -244,9 +244,9 @@ class AuditRealWorldRegressionTest(TestCase):
             AuditLog.objects.bulk_create([AuditLog(action='x')], update_conflicts=True)
 
     def test_password_change_via_admin_view_is_audited(self):
-        """真实走 /admin/core/user/<id>/password/ 改密，pre_save 必须留下 password_change。"""
+        """真实走 /admin/accounts/user/<id>/password/ 改密，pre_save 必须留下 password_change。"""
         self.client.force_login(self.user)
-        url = f'/admin/core/user/{self.user.pk}/password/'
+        url = f'/admin/accounts/user/{self.user.pk}/password/'
         response = self.client.post(url, {'password1': 'NewPass12345', 'password2': 'NewPass12345'})
         self.assertEqual(response.status_code, 302)
         entry = AuditLog.objects.get(action=AuditAction.PASSWORD_CHANGE)
@@ -307,7 +307,7 @@ class AuditRealWorldRegressionTest(TestCase):
     def test_save_model_does_not_emit_garbage_m2m_value(self):
         """M2M 字段不得被 model_to_changes 序列化成 'auth.Group.None'。"""
         admin_instance = AuditModelAdmin(get_user_model(), admin.site)
-        request = RequestFactory().post(f'/admin/core/user/{self.user.pk}/change/')
+        request = RequestFactory().post(f'/admin/accounts/user/{self.user.pk}/change/')
         request.user = self.user
         form = Mock(changed_data=['groups', 'phone'])
         admin_instance.save_model(request, self.user, form, True)
@@ -324,7 +324,7 @@ class AuditAdminMixinTest(TestCase):
             is_staff=True, is_superuser=True,
         )
         self.factory = RequestFactory()
-        self.request = self.factory.post('/admin/core/user/1/change/')
+        self.request = self.factory.post('/admin/accounts/user/1/change/')
         self.request.user = self.user
         self.request._real_ip = '10.0.0.1'
         self.request.audit_request_id = 'req-admin'

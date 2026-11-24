@@ -1,3 +1,4 @@
+"""公共底座能力单测：运行时配置、健康检查、媒体鉴权、契约检查器、真实 IP、Axes 锁定响应。"""
 import contextlib
 import importlib.util
 import io
@@ -7,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import warnings
-from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -16,41 +16,7 @@ from django.contrib.auth import get_user_model
 from django.http import Http404
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
-from common.email.password import generate_secure_password, send_temp_password_email
 from config.urls import health_check, media_download
-
-
-class EmailTest(TestCase):
-    """模板测试：不发送真实邮件，也不使用任何个人邮箱。"""
-
-    def test_send_password_email(self):
-        password = generate_secure_password()
-
-        with patch(
-            'common.email.password.send_password_email_task.delay',
-            return_value=Mock(id='task-test-001'),
-        ) as delay_mock:
-            task_id = send_temp_password_email(
-                user_email='test@example.com',
-                password=password,
-                username='测试用户',
-            )
-
-        self.assertEqual(task_id, 'task-test-001')
-        delay_mock.assert_called_once_with(
-            user_email='test@example.com',
-            password=password,
-            username='测试用户',
-        )
-
-
-class AuthRedirectTest(TestCase):
-    """模板只有 admin，登录相关跳转不能落到 Django 默认的 accounts 路由。"""
-
-    def test_admin_redirects(self):
-        self.assertEqual(settings.LOGIN_URL, '/admin/login/')
-        self.assertEqual(settings.LOGIN_REDIRECT_URL, '/admin/')
-        self.assertEqual(settings.LOGOUT_REDIRECT_URL, '/admin/login/')
 
 
 class RuntimeConfigTest(TestCase):
@@ -176,12 +142,12 @@ class MediaDownloadTest(TestCase):
 
 
 class ContractCheckTest(SimpleTestCase):
-    """接入契约 v2.3 检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
+    """接入契约 v3.0.0 检查器：纯 AST 判定，不 import settings、不依赖数据库。"""
 
     SETTINGS = """\
 SECRET_KEY = env('SECRET_KEY', default='')
 LOGIN_URL = '/admin/login/'
-AUTH_USER_MODEL = 'core.User'
+AUTH_USER_MODEL = 'accounts.User'
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -271,7 +237,7 @@ def audit_log(**kwargs):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        for folder in ('django/config', 'django/core', 'django/common', 'django/audit', 'django/jobs/migrations'):
+        for folder in ('django/config', 'django/accounts', 'django/common', 'django/audit', 'django/jobs/migrations'):
             (root / folder).mkdir(parents=True, exist_ok=True)
         (root / 'django' / 'manage.py').write_text('# manage\n', encoding='utf-8')
         (root / 'django' / 'config' / 'settings.py').write_text(
@@ -280,14 +246,20 @@ def audit_log(**kwargs):
         )
         (root / 'django' / 'config' / 'wsgi.py').write_text(self.WSGI, encoding='utf-8')
         (root / 'django' / 'config' / 'urls.py').write_text(self.URLS, encoding='utf-8')
-        (root / 'django' / 'core' / 'models.py').write_text(self.MODELS, encoding='utf-8')
+        (root / 'django' / 'accounts' / 'models.py').write_text(self.MODELS, encoding='utf-8')
         (root / 'django' / 'audit' / 'models.py').write_text(self.AUDIT_MODELS, encoding='utf-8')
         (root / 'django' / 'audit' / 'services.py').write_text(self.AUDIT_SERVICES, encoding='utf-8')
+        template = (
+            root / 'django' / 'jobs' / 'templates' / 'admin' / 'jobs' / 'job'
+            / 'change_form.html'
+        )
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text('{% extends "admin/change_form.html" %}', encoding='utf-8')
         (root / 'django' / 'jobs' / 'migrations' / '0001_initial.py').write_text(
             '# initial\n', encoding='utf-8'
         )
         marker = {
-            'contract': 'v2.3', 'tier': tier, 'project': 'fixture',
+            'contract': 'v3.0.0', 'tier': tier, 'project': 'fixture',
             'role': 'test', 'notes': notes,
             'external_boundaries': boundaries or [],
         }
@@ -333,7 +305,7 @@ def audit_log(**kwargs):
 
     def test_auth_user_model_required(self):
         root = self.make_project(
-            settings_text=self.SETTINGS.replace("AUTH_USER_MODEL = 'core.User'\n", '')
+            settings_text=self.SETTINGS.replace("AUTH_USER_MODEL = 'accounts.User'\n", '')
         )
         self.assertIn(
             'auth_user_model',
@@ -384,7 +356,7 @@ def audit_log(**kwargs):
 
     def test_audit_single_entry_rejects_direct_writes(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'views.py').write_text(
+        (root / 'django' / 'accounts' / 'views.py').write_text(
             'from audit.models import AuditLog\n'
             'def view():\n'
             '    AuditLog.objects.create(action="x")\n',
@@ -397,7 +369,7 @@ def audit_log(**kwargs):
 
     def test_audit_single_entry_catches_bulk_create_and_instance_save(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'views.py').write_text(
+        (root / 'django' / 'accounts' / 'views.py').write_text(
             'from audit.models import AuditLog\n'
             'def view():\n'
             '    AuditLog.objects.bulk_create([AuditLog(action="x")])\n'
@@ -411,7 +383,7 @@ def audit_log(**kwargs):
 
     def test_orm_raw_sql_escape_hatch_rejected(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'views.py').write_text(
+        (root / 'django' / 'accounts' / 'views.py').write_text(
             'def view():\n'
             '    User.objects.raw("SELECT 1")\n'
             '    User.objects.extra(where=["1=1"])\n',
@@ -425,7 +397,7 @@ def audit_log(**kwargs):
     def test_business_raw_and_extra_methods_are_not_raw_sql(self):
         """client.raw() / parser.extra() 是普通业务方法，不能当 ORM 裸 SQL。"""
         root = self.make_project()
-        (root / 'django' / 'core' / 'client.py').write_text(
+        (root / 'django' / 'accounts' / 'client.py').write_text(
             'class Client:\n'
             '    def raw(self, value):\n'
             '        return value\n'
@@ -445,7 +417,7 @@ def audit_log(**kwargs):
 
     def test_rawsql_attribute_and_annassign_are_detected(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'expr.py').write_text(
+        (root / 'django' / 'accounts' / 'expr.py').write_text(
             'expressions.RawSQL("SELECT 1")\n', encoding='utf-8'
         )
         self.assertIn(
@@ -454,8 +426,8 @@ def audit_log(**kwargs):
         )
         typed = self.make_project(
             settings_text=self.SETTINGS.replace(
-                "AUTH_USER_MODEL = 'core.User'",
-                "AUTH_USER_MODEL: str = 'core.User'",
+                "AUTH_USER_MODEL = 'accounts.User'",
+                "AUTH_USER_MODEL: str = 'accounts.User'",
             ).replace(
                 "SECRET_KEY = env('SECRET_KEY', default='')",
                 "SECRET_KEY: str = env('SECRET_KEY', default='')",
@@ -468,7 +440,7 @@ def audit_log(**kwargs):
     def test_audit_single_entry_catches_chained_delete(self):
         """AuditLog.objects.filter(...).delete() 也要被门禁拦住。"""
         root = self.make_project()
-        (root / 'django' / 'core' / 'views.py').write_text(
+        (root / 'django' / 'accounts' / 'views.py').write_text(
             'from audit.models import AuditLog\n'
             'AuditLog.objects.filter(action="x").delete()\n',
             encoding='utf-8',
@@ -483,7 +455,7 @@ def audit_log(**kwargs):
         (root / 'django' / 'audit' / 'internal.py').write_text(
             'AuditLog.objects.create(action="x")\n', encoding='utf-8'
         )
-        (root / 'django' / 'core' / 'test_extra.py').write_text(
+        (root / 'django' / 'accounts' / 'test_extra.py').write_text(
             'AuditLog.objects.create(action="x")\n', encoding='utf-8'
         )
         self.assertNotIn(
@@ -493,7 +465,7 @@ def audit_log(**kwargs):
 
     def test_csrf_bypass_is_rejected(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'evil.py').write_text(
+        (root / 'django' / 'accounts' / 'evil.py').write_text(
             "class V:\n"
             "    def __init__(self, request):\n"
             "        request._dont_enforce_csrf_checks = True\n",
@@ -506,7 +478,7 @@ def audit_log(**kwargs):
 
     def test_csrf_exempt_warns(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'views.py').write_text(
+        (root / 'django' / 'accounts' / 'views.py').write_text(
             "from django.views.decorators.csrf import csrf_exempt\n"
             "@csrf_exempt\ndef view(request):\n    pass\n",
             encoding='utf-8',
@@ -519,7 +491,7 @@ def audit_log(**kwargs):
     def test_raw_sql_is_fail_and_test_strings_not_misreported(self):
         root = self.make_project()
         # 测试文件里的字符串常量不应被当成真实调用
-        (root / 'django' / 'core' / 'tests.py').write_text(
+        (root / 'django' / 'accounts' / 'tests.py').write_text(
             "SNIPPET = \"sqlite3.connect('x.db'); cursor.execute('DROP TABLE')\"\n",
             encoding='utf-8',
         )
@@ -527,7 +499,7 @@ def audit_log(**kwargs):
             'no_raw_sql_in_django',
             self.codes_at(self.checker.check_project(root), 'FAIL'),
         )
-        (root / 'django' / 'core' / 'adapter.py').write_text(
+        (root / 'django' / 'accounts' / 'adapter.py').write_text(
             "import sqlite3\nsqlite3.connect('legacy.db')\n", encoding='utf-8'
         )
         self.assertIn(
@@ -549,7 +521,7 @@ def audit_log(**kwargs):
 
     def test_business_execute_is_not_raw_sql(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'runner.py').write_text(
+        (root / 'django' / 'accounts' / 'runner.py').write_text(
             "class Runner:\n"
             "    def execute(self, command):\n"
             "        return command\n"
@@ -562,7 +534,7 @@ def audit_log(**kwargs):
             'no_raw_sql_in_django',
             self.codes_at(self.checker.check_project(root), 'FAIL'),
         )
-        (root / 'django' / 'core' / 'adapter.py').write_text(
+        (root / 'django' / 'accounts' / 'adapter.py').write_text(
             "with connection.cursor() as cursor:\n"
             "    cursor.execute('SELECT * FROM users')\n",
             encoding='utf-8',
@@ -574,7 +546,7 @@ def audit_log(**kwargs):
 
     def test_bulk_db_methods_and_strict_exempt_files(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'bulk.py').write_text(
+        (root / 'django' / 'accounts' / 'bulk.py').write_text(
             "cursor.executemany('INSERT INTO t VALUES (?)', rows)\n",
             encoding='utf-8',
         )
@@ -584,7 +556,7 @@ def audit_log(**kwargs):
         )
         # PRAGMA 只在 django/common/apps.py 豁免，换文件即 FAIL
         other = self.make_project()
-        (other / 'django' / 'core' / 'db.py').write_text(
+        (other / 'django' / 'accounts' / 'db.py').write_text(
             "cursor.execute('PRAGMA journal_mode=WAL')\n", encoding='utf-8'
         )
         self.assertIn(
@@ -599,10 +571,10 @@ def audit_log(**kwargs):
         root = Path(tmp.name)
         (root / 'manage.py').write_text('# flat\n', encoding='utf-8')
         (root / 'config').mkdir()
-        (root / 'core').mkdir()
+        (root / 'accounts').mkdir()
         (root / 'common').mkdir()
         (root / '.contract.json').write_text(json.dumps({
-            'contract': 'v2.3', 'tier': 2, 'project': 'flat', 'role': 'project',
+            'contract': 'v3.0.0', 'tier': 2, 'project': 'flat', 'role': 'project',
             'notes': '', 'external_boundaries': [],
         }), encoding='utf-8')
         codes = self.codes_at(self.checker.check_project(root), 'FAIL')
@@ -653,7 +625,7 @@ def audit_log(**kwargs):
     def test_external_boundaries_validation(self):
         # 登记在 django/ 内 + 缺字段 → WARN
         bad = [{
-            'path': 'django/core/views.py', 'privilege': 'root',
+            'path': 'django/accounts/views.py', 'privilege': 'root',
             'reason': '', 'interface': 'stdin',
         }]
         root = self.make_project(tier=3, notes='承载模式', boundaries=bad)
@@ -705,19 +677,60 @@ def audit_log(**kwargs):
     def test_json_report_shape(self):
         report = self.checker.check_project(self.make_project())
         data = self.checker.build_json(report)
-        self.assertEqual(data['contract'], 'v2.3')
+        self.assertEqual(data['contract'], 'v3.0.0')
         self.assertEqual(data['summary']['FAIL'], 0)
         self.assertIsInstance(data['findings'], list)
 
     def test_strict_mode_fails_on_warning(self):
         root = self.make_project()
-        (root / 'django' / 'core' / 'views.py').write_text(
+        (root / 'django' / 'accounts' / 'views.py').write_text(
             "from django.views.decorators.csrf import csrf_exempt\n@csrf_exempt\ndef v(): pass\n",
             encoding='utf-8',
         )
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.checker.main([str(root)]), 0)
             self.assertEqual(self.checker.main([str(root), '--strict']), 1)
+
+    def test_config_must_not_hold_business_modules(self):
+        root = self.make_project()
+        (root / 'django' / 'config' / 'models.py').write_text('# model\n', encoding='utf-8')
+        self.assertIn(
+            'config_no_business_modules',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
+    def test_self_app_must_use_full_appconfig_path(self):
+        root = self.make_project(
+            settings_text=self.SETTINGS + "\nBUSINESS_APPS = ['common']\n"
+        )
+        self.assertIn(
+            'self_app_config_paths',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
+    def test_jobs_admin_template_must_live_inside_jobs_app(self):
+        root = self.make_project()
+        (root / 'django' / 'jobs' / 'templates' / 'admin' / 'jobs' / 'job'
+         / 'change_form.html').unlink()
+        legacy = root / 'django' / 'templates' / 'admin' / 'jobs' / 'job'
+        legacy.mkdir(parents=True)
+        (legacy / 'change_form.html').write_text('{# legacy #}', encoding='utf-8')
+        self.assertIn(
+            'jobs_admin_template_home',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
+
+    def test_platform_must_not_import_business_app(self):
+        root = self.make_project(
+            settings_text=self.SETTINGS + "\nBUSINESS_APPS = ['assets.apps.AssetsConfig']\n"
+        )
+        (root / 'django' / 'common' / 'leak.py').write_text(
+            'from assets.models import Asset\n', encoding='utf-8'
+        )
+        self.assertIn(
+            'no_reverse_business_import',
+            self.codes_at(self.checker.check_project(root), 'FAIL'),
+        )
 
 
 class RealIPMiddlewareTest(SimpleTestCase):

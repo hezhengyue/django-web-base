@@ -1,23 +1,29 @@
-# common/email/tasks.py
+"""账户相关异步任务：临时密码邮件。
+
+Celery 通过 config/celery.py 的 autodiscover_tasks() 自动发现本模块。
+邮件业务文案属于账户域，放在 accounts 而不是 common/email（后者只做底层发信）。
+"""
 import logging
 from html import escape
 
 from celery import shared_task
-from django.core.mail import send_mail
-from django.conf import settings
+
+from common.email.sender import send_email_message
 
 logger = logging.getLogger(__name__)
 
-@shared_task(bind=True)  # 🔹 移除 max_retries、default_retry_delay
+
+@shared_task(bind=True)
 def send_password_email_task(self, user_email: str, password: str, username: str = ''):
-    """
-    异步发送临时密码邮件（单次执行，无重试）
-    """
+    """异步发送临时密码邮件（单次执行，无重试）。"""
     safe_username = escape(username or '用户')
     safe_password = escape(password)
 
     subject = '【系统通知】您的初始密码已生成'
-    message = f'您好 {username or "用户"}，\n\n您的临时登录密码为：{password}\n\n为保障安全，请在首次登录后立即修改密码。'
+    message = (
+        f'您好 {username or "用户"}，\n\n您的临时登录密码为：{password}\n\n'
+        '为保障安全，请在首次登录后立即修改密码。'
+    )
     html_message = f"""
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px;">
         <h2>您好 {safe_username}，</h2>
@@ -31,20 +37,15 @@ def send_password_email_task(self, user_email: str, password: str, username: str
         </p>
     </div>
     """
-    
+
     try:
-        send_mail(
-            subject=subject,
-            message=message,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[user_email],
-            html_message=html_message,
-            fail_silently=False
+        send_email_message(
+            subject, message, [user_email],
+            html_message=html_message, fail_silently=False,
         )
-        logger.info(f"✅ 异步邮件发送成功: {user_email}")
+        logger.info('异步邮件发送成功: %s', user_email)
         return True
-        
-    except Exception as e:
-        # 🔹 关键改动：失败只记录日志，不重试
-        logger.error(f"❌ 邮件发送失败 {user_email}: {e}", exc_info=True)
-        return False  # 返回 False 表示失败，但不再重试
+    except Exception as exc:
+        # 失败只记日志，不重试：临时密码由业务侧重置，重试只会重复投递旧凭据。
+        logger.error('邮件发送失败 %s: %s', user_email, exc, exc_info=True)
+        return False

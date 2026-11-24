@@ -1,6 +1,8 @@
 # django-web-base —— Django 双模式统一底座
 
-当前版本：**v2.3.0**（2026-11-23）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计；v2.2 修复审计事务/改密/M2M/日期边界与只追加绕过等硬 Bug，Nginx 升至 1.31.9 修复 HTTP/2 RCE，契约收紧 ORM raw/extra 与审计直写门禁；v2.3 修正 raw/extra 误报并补齐 RawSQL 属性链与审计链式删除检测，清理冗余索引与审计模块细节。
+当前版本：**v3.0.0**（2026-11-24）。v1.x 为双模式底座与离线 wheel；v2 引入分层接入契约、本机反代真实 IP、JSON/HTML 双模 Axes 锁定、裸机任务线程化与任务日志增量接口；v2.1 移除 SimpleUI / django-import-export / django-auditlog，改用原生 Django Admin 与独立 `audit` app 统一审计；v2.2 修复审计事务/改密/M2M/日期边界与只追加绕过等硬 Bug，Nginx 升至 1.31.9 修复 HTTP/2 RCE，契约收紧 ORM raw/extra 与审计直写门禁；v2.3 修正 raw/extra 误报并补齐 RawSQL 属性链与审计链式删除检测，清理冗余索引与审计模块细节。
+
+**v3.0.0 变更说明**：用户模块 `core` 更名为 `accounts`（AppConfig 为 `AccountsConfig`，`AUTH_USER_MODEL='accounts.User'`，表名 `accounts_user`），`django/` 下仍保持 `config/`、`accounts/`、`common/`、`audit/`、`jobs/` 的扁平原生布局，不引入 `apps/` 中间层或 DDD 多层结构。`INSTALLED_APPS` 改为 `DJANGO_APPS` / `THIRD_PARTY_APPS` / `BASE_APPS` / `BUSINESS_APPS` 四段式显式分组，自研 App 统一登记完整 `AppConfig` 路径；模块测试按职责拆分为 `accounts/tests.py`（用户与认证）与 `common/tests.py`（公共工具、中间件、健康检查、契约检查器等）；账户密码邮件组装逻辑迁入 `accounts/`，`common/email/` 只留底层发信能力；jobs 专属 Admin 模板归位到 `django/jobs/templates/`。契约升至 v3.0.0，第 1 层由 24 项增至 28 项（新增 config 无业务模块、自研 App 完整路径、jobs 模板归位、平台层不反向依赖业务四项门禁）。同时新增 `docs/` 工程规范体系与开发者/AI 协作必读索引。
 
 所有 Django 项目的标准模板。**同一份代码、同一套后台**，两种运行模式按 `.env` 的一个开关切换：
 
@@ -11,7 +13,20 @@
 
 两种模式共用：Django Auth、原生 Django Admin、django-axes 防爆破、独立 `audit` app 统一审计、任务中心。不引入第三方 Admin UI / 导入导出 / 审计插件。
 
-派生项目按 [CONTRACT.md](CONTRACT.md) 的分层契约对齐，并用 `./start.sh contract:check` 自检；本模板自身登记为第 2 层标杆。前端接入约定见 [FRONTEND.md](FRONTEND.md)（底座不绑定技术栈，原生 Admin 为默认前端）。
+派生项目按 [CONTRACT.md](CONTRACT.md) 的分层契约对齐，并用 `./start.sh contract:check` 自检；本模板自身登记为第 2 层标杆。前端接入约定见 [docs/FRONTEND.md](docs/FRONTEND.md)（底座不绑定技术栈，原生 Admin 为默认前端）。
+
+## 开发者与 AI 协作必读规范索引
+
+**开始任何业务开发、或让 AI 在本仓库写代码前，必须依次阅读以下四份文件**：
+
+| 顺序 | 文档 | 解决什么问题 |
+| --- | --- | --- |
+| 1 | [CONTRACT.md](CONTRACT.md) | 机器可验证的强制契约（FAIL/WARN 与退出码），冲突时以检查器为准 |
+| 2 | [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) | 顶层与 `django/` 内各目录放什么，L0→L3 单向依赖 DAG |
+| 3 | [docs/DJANGO_APP_GUIDE.md](docs/DJANGO_APP_GUIDE.md) | App 划分原则、渐进式内部结构、新 App 接入 6 条铁律 |
+| 4 | [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) | 命名表与黑名单、数据与安全规范、异步/邮件边界、能力复用对照 |
+
+前端接入另见 [docs/FRONTEND.md](docs/FRONTEND.md)。
 
 ---
 
@@ -151,7 +166,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 
 ## 7. 接入契约（给派生项目）
 
-[CONTRACT.md](CONTRACT.md) 定义 v2.3 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`core.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，共 24 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
+[CONTRACT.md](CONTRACT.md) 定义 v3.0.0 三层契约：**第 1 层底座强制统一**（标准目录结构、Auth/`accounts.User`、原生 Admin/独立 audit app/Axes、中间件顺序、CSRF、ORM、零业务裸 SQL，外加 config 无业务模块 / 自研 App 完整路径 / jobs 模板归位 / 平台不反向依赖业务四项，共 28 项，FAIL 即退出码 1），**第 2 层底座可选能力**（jobs / 双模式 / 测试，软报告；`csrf_exempt` 记 WARN），**第 3 层外部系统边界**（特权/守护脚本必须在 `django/` 外并逐项登记）。判定规则：新项目从第 2 层起步，存在特权/守护组件的项目走第 3 层，第 1 层零例外。
 
 ```bash
 ./start.sh contract:check                  # 检查当前项目
@@ -160,7 +175,7 @@ cp .env.example .env      # 必须修改 SECRET_KEY / 数据库密码 / HOSTS
 ./start.sh contract:check --strict         # WARN 也算失败
 ```
 
-检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v2.3 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约次版本，已登记项目不会被静默判为不合规。
+检查器纯 AST 读源码，不 import settings、不要求目标机装齐依赖；裸 SQL 与 CSRF 绕过都用 AST 判定，测试文件里的 SQL 字符串不会被误报。项目根 `.contract.json` 声明 `contract` 版本、`tier`、`role`、`notes` 与 `external_boundaries`；本模板已登记为 `v3.0.0 / tier 2 / reference`。v1 的 `raw_sql_allowlist` 已取消，`SELECT 1` 与 `PRAGMA` 由检查器内置豁免。新增或收紧检查项会升契约版本，已登记项目不会被静默判为不合规。
 
 ### 7.1 任务中心接口（派生项目直接复用）
 
@@ -219,13 +234,13 @@ audit_log(
 - 敏感字段统一脱敏：`password/token/secret/cookie/session/csrf/authorization/api_key/private_key/credential/jwt/salt` 等键的值写成 `***`；`sanitize_value` 限制递归深度与条目数，`NaN`/`Infinity` 转字符串避免 JSONB 拒绝写入，绝不记录凭据明文。
 - 查询与导出：`build_audit_queryset()` 返回未切片 QuerySet（可继续 filter/分页），`query_audit_logs(limit=200)` 为带上限的便捷入口，两者都支持 `event_type` 过滤；`export_audit_csv()` 流式导出（BOM + 本地时区 + `=+-@` 公式注入中和 + 50000 行上限 + `事件分类` 列），带 `request` 时记一条 `(security, 审计, export)` 自留痕并排除自身。
 - `AuditContextMiddleware` 生成/透传 `X-Request-ID`（清洗后写入响应头），用 `ContextVar` 提供请求上下文；**仅支持 WSGI**（Waitress），ASGI 需改写为 `@sync_and_async_middleware`。
-- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；修改时按标量权限字段拆成 `update/business` 与 `permission_change/security`（权限新旧值完整留在 `changes`），M2M 权限组与普通关联分别记 security/business；`password_change` 由 `audit/signals.py` 的 `pre_save` 监听密码哈希变化（覆盖管理员改他人、本人自助改、代码 `set_password` 三条路径）。`core.UserAdmin` 已设 `audit_module = '用户管理'`。
+- Admin 自动审计：业务 ModelAdmin 继承 `audit.admin.AuditModelAdmin` 即自动记 create/update/delete/bulk_delete；修改时按标量权限字段拆成 `update/business` 与 `permission_change/security`（权限新旧值完整留在 `changes`），M2M 权限组与普通关联分别记 security/business；`password_change` 由 `audit/signals.py` 的 `pre_save` 监听密码哈希变化（覆盖管理员改他人、本人自助改、代码 `set_password` 三条路径）。`accounts.UserAdmin` 已设 `audit_module = '用户管理'`。
 - 审计后台 `AuditLogAdmin` 只读，`event_type` 同时出现在 `list_display` 与 `list_filter`，提供分页与 CSV 导出 action，禁止新增/修改/删除历史。
 - 登录、退出、登录失败、Axes 账号锁定由 `audit/signals.py` 自动记为 `(security, 认证, 标准动作)`（可用 `AUDIT_CAPTURE_EVENTS` 按事件关闭避免双写）；清理任务 `audit.tasks.clean_old_audit_logs` 默认不进 Beat，按 `AUDIT_RETENTION_DAYS` 显式触发，另有 `python manage.py audit_purge --days N --dry-run`。
 
 验收（**必须带 app 标签**，否则 Django 在项目根只发现 0 个测试，属于假通过）：
 
 ```bash
-python3 django/manage.py test core common jobs audit
+python3 django/manage.py test accounts common jobs audit
 python3 scripts/contract_check.py . --strict   # 期望 0 FAIL / 0 WARN
 ```

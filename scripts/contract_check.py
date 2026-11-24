@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/contract_check.py
-"""接入契约 v2.3 的机器可读检查器（CONTRACT.md 的判定实现）。
+"""接入契约 v3.0.0 的机器可读检查器（CONTRACT.md 的判定实现）。
 
 只用标准库 + AST 读源码，绝不 import Django settings：
   - 不触发 import 阶段的目录创建 / 环境变量校验
@@ -18,7 +18,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-CONTRACT_VERSION = "v2.3"
+CONTRACT_VERSION = "v3.0.0"
 VALID_TIERS = (1, 2, 3)
 
 TIER_TITLES = {
@@ -171,6 +171,56 @@ def assignment_node(tree: ast.Module | None, name: str) -> ast.AST | None:
             if node.target.id == name:
                 return node
     return None
+
+
+def _binop_names(node: ast.AST) -> list[str]:
+    """展开 INSTALLED_APPS = A + B + C + D 中的变量名（按拼接顺序）。"""
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _binop_names(node.left) + _binop_names(node.right)
+    return []
+
+
+def collect_installed_apps(tree: ast.Module | None) -> list[str]:
+    """兼容两种写法：直接字面量，或 DJANGO_APPS + THIRD_PARTY_APPS + BASE_APPS + BUSINESS_APPS。
+
+    v3.0 的 settings 采用四段式分组，并可能在 THIRD_PARTY_APPS 上调用 .append()；
+    旧项目直接写 INSTALLED_APPS = [...] 也要继续判得对（0 误报）。
+    """
+    if tree is None:
+        return []
+    groups: dict[str, list[str]] = {}
+    for name in ("DJANGO_APPS", "THIRD_PARTY_APPS", "BASE_APPS", "BUSINESS_APPS"):
+        seq = list_sequence(tree, name)
+        if seq is not None:
+            groups[name] = seq
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr not in ("append", "extend"):
+            continue
+        owner = dotted_name(node.func.value)
+        if owner not in groups:
+            continue
+        for arg in node.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                groups[owner].append(arg.value)
+            elif isinstance(arg, (ast.List, ast.Tuple)):
+                groups[owner].extend(
+                    elt.value for elt in arg.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                )
+    direct = list_sequence(tree, "INSTALLED_APPS")
+    if direct is not None:
+        return direct
+    node = assignment_node(tree, "INSTALLED_APPS")
+    if node is not None and isinstance(node.value, ast.BinOp):
+        result: list[str] = []
+        for name in _binop_names(node.value):
+            result.extend(groups.get(name, []))
+        return result
+    return []
 
 
 def dotted_name(node: ast.AST) -> str:
@@ -385,7 +435,7 @@ def scan_csrf_exempt(root: Path) -> list[str]:
 
 
 def has_orm_models(root: Path) -> bool:
-    tree, _ = parse_python(root / "django" / "core" / "models.py")
+    tree, _ = parse_python(root / "django" / "accounts" / "models.py")
     if tree is None:
         return False
     for node in ast.walk(tree):
@@ -420,7 +470,7 @@ def check_auth_user_model(settings_tree: ast.Module | None) -> bool:
     return (
         isinstance(node, (ast.Assign, ast.AnnAssign))
         and isinstance(node.value, ast.Constant)
-        and node.value.value == "core.User"
+        and node.value.value == "accounts.User"
     )
 
 
@@ -529,6 +579,89 @@ def head_name(node: ast.AST) -> str:
             return ""
 
 
+SELF_APP_NAMES = {"accounts", "common", "audit", "jobs"}
+PLATFORM_APP_NAMES = {"config", "common", "accounts", "audit", "jobs"}
+
+
+def scan_config_business_modules(root: Path) -> list[str]:
+    """config/ 只做装配：目录树内不得出现 models.py / services.py。"""
+    config_dir = root / "django" / "config"
+    if not config_dir.is_dir():
+        return []
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in config_dir.rglob("*")
+        if path.is_file() and path.name in ("models.py", "services.py")
+    )
+
+
+def check_self_app_config_paths(tree: ast.Module | None) -> list[str]:
+    """BASE_APPS / BUSINESS_APPS 中的自研 App 必须是 <app>.apps.<Name>Config。"""
+    if tree is None:
+        return []
+    problems: list[str] = []
+    declared = False
+    for group in ("BASE_APPS", "BUSINESS_APPS"):
+        seq = list_sequence(tree, group)
+        if seq is None:
+            continue
+        declared = True
+        for item in seq:
+            head = item.split(".", 1)[0]
+            if head not in SELF_APP_NAMES:
+                continue
+            parts = item.split(".")
+            if len(parts) != 3 or parts[1] != "apps" or not parts[2].endswith("Config"):
+                problems.append(f"{group}: {item}")
+    # 尚未迁移到四段式的老项目不误报，由 docs/PROJECT_STRUCTURE.md 引导迁移
+    return problems if declared else []
+
+
+def check_jobs_admin_template(root: Path) -> bool:
+    """jobs 专属 Admin 模板必须归位到 jobs/templates/，全局目录不得残留。"""
+    src_root = root / "django"
+    expected = src_root / "jobs" / "templates" / "admin" / "jobs" / "job" / "change_form.html"
+    legacy = src_root / "templates" / "admin" / "jobs"
+    return expected.is_file() and not legacy.exists()
+
+
+def scan_reverse_business_imports(root: Path, settings_tree: ast.Module | None) -> list[str]:
+    """L1/L2 平台层不得 import 业务 App（L3）；依赖只能由业务单向指向平台。"""
+    business: set[str] = set()
+    for item in list_sequence(settings_tree, "BUSINESS_APPS") or []:
+        head = item.split(".", 1)[0]
+        if head and head not in PLATFORM_APP_NAMES:
+            business.add(head)
+    src_root = root / "django"
+    if src_root.is_dir():
+        for entry in src_root.iterdir():
+            if (
+                entry.is_dir()
+                and entry.name not in PLATFORM_APP_NAMES
+                and entry.name not in IGNORED_DIRS
+                and (entry / "__init__.py").is_file()
+            ):
+                business.add(entry.name)
+    if not business:
+        return []
+    hits: list[str] = []
+    for rel, _path, tree in iter_python_files(root):
+        parts = Path(rel).parts
+        if len(parts) < 2 or parts[1] not in ("common", "audit", "jobs"):
+            continue
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                modules = [node.module] if node.module else []
+            for module in modules:
+                head = module.split(".", 1)[0]
+                if head in business:
+                    hits.append(f"{rel}:{node.lineno} ({module})")
+    return sorted(set(hits))
+
+
 def check_external_boundaries(root: Path, marker: dict, tier: int) -> list[str]:
     """返回第 3 层 WARN 列表；非 tier 3 项目也校验已登记条目的合法性。"""
     problems: list[str] = []
@@ -602,16 +735,16 @@ def check_project(root: Path) -> Report:
     src_root = root / "django"
     settings_path = src_root / "config" / "settings.py"
     settings_tree, settings_source = parse_python(settings_path)
-    apps = list_sequence(settings_tree, "INSTALLED_APPS") or []
+    apps = collect_installed_apps(settings_tree)
     middleware = list_sequence(settings_tree, "MIDDLEWARE") or []
     backends = list_sequence(settings_tree, "AUTHENTICATION_BACKENDS") or []
 
     # ================= 第 1 层：底座强制统一 =================
-    required_layout = ["manage.py", "config", "core", "common"]
+    required_layout = ["manage.py", "config", "accounts", "common", "audit", "jobs"]
     missing_layout = [p for p in required_layout if not (src_root / p).exists()]
     report.check(
         not missing_layout, "FAIL", 1, "layout_django_dir",
-        "保留标准 django/ 目录结构（manage.py / config / core / common）",
+        "保留标准 django/ 目录结构（manage.py / config / accounts / common / audit / jobs）",
         "缺失或改名：" + ", ".join("django/" + p for p in missing_layout),
     )
 
@@ -633,8 +766,8 @@ def check_project(root: Path) -> Report:
 
     report.check(
         check_auth_user_model(settings_tree), "FAIL", 1, "auth_user_model",
-        "AUTH_USER_MODEL 显式固定为 'core.User'",
-        "业务附属账号另建业务 App 模型，不得替换 core.User",
+        "AUTH_USER_MODEL 显式固定为 'accounts.User'",
+        "业务附属账号另建业务 App 模型，不得替换 accounts.User",
     )
 
     report.check("django.contrib.auth" in apps, "FAIL", 1, "auth_app",
@@ -716,7 +849,7 @@ def check_project(root: Path) -> Report:
     report.check(
         has_orm_models(root) and any(src_root.glob("*/migrations/0*.py")),
         "FAIL", 1, "orm_and_migrations",
-        "core/models.py 使用 ORM 且存在 migrations/0*.py",
+        "accounts/models.py 使用 ORM 且存在 migrations/0*.py",
     )
 
     raw_sql = scan_raw_sql(root)
@@ -732,8 +865,38 @@ def check_project(root: Path) -> Report:
         marker_error or "",
     )
 
+    config_modules = scan_config_business_modules(root)
+    report.check(
+        not config_modules, "FAIL", 1, "config_no_business_modules",
+        "config/ 只做装配，不含 models.py / services.py",
+        "命中：" + ", ".join(config_modules) if config_modules else "",
+    )
+
+    bad_paths = check_self_app_config_paths(settings_tree)
+    report.check(
+        not bad_paths, "FAIL", 1, "self_app_config_paths",
+        "BASE_APPS / BUSINESS_APPS 中的自研 App 使用完整 AppConfig 路径",
+        "命中：" + ", ".join(bad_paths) if bad_paths else "",
+    )
+
+    report.check(
+        check_jobs_admin_template(root), "FAIL", 1, "jobs_admin_template_home",
+        "jobs 专属 Admin 模板位于 django/jobs/templates/admin/jobs/",
+        "不得留在 django/templates/admin/jobs/",
+    )
+
+    reverse_imports = scan_reverse_business_imports(root, settings_tree)
+    report.check(
+        not reverse_imports, "FAIL", 1, "no_reverse_business_import",
+        "common/ / audit/ / jobs/ 不反向 import 业务 App",
+        "命中：" + ", ".join(reverse_imports) if reverse_imports else "",
+    )
+
     # ================= 第 2 层：底座可选能力（软报告） =================
-    report.info("jobs" in apps, 2, "jobs_app", "jobs 已启用")
+    report.info(
+        any(a == "jobs" or a.startswith("jobs.") for a in apps),
+        2, "jobs_app", "jobs 已启用",
+    )
     report.info("STANDALONE" in (settings_source or ""), 2, "dual_mode", "保留双模式开关")
     report.info(
         any(is_test_file(rel) for rel, _path, _tree in iter_python_files(root)),
@@ -807,7 +970,7 @@ def build_json(report: Report) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="检查 Django 项目是否符合 django-web-base 接入契约 v2.3"
+        description="检查 Django 项目是否符合 django-web-base 接入契约 v3.0.0"
     )
     parser.add_argument("root", nargs="?", default=".", help="项目根目录（默认当前目录）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
