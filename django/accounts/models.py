@@ -5,7 +5,7 @@ from django.core.validators import RegexValidator
 from django.utils.translation import gettext_lazy as _
 
 class User(AbstractUser):
-    """自定义用户模型 - Django 5.2 兼容"""
+    """自定义用户模型 - Django 6.0 兼容"""
     phone = models.CharField(
         max_length=20,
         blank=True,

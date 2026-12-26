@@ -52,7 +52,7 @@ def media_download(request, path):
             show_indexes=False,
         )
     except SuspiciousFileOperation as exc:
-        # Django 5.2 的 static.serve 会直接抛 SuspiciousFileOperation；
+        # static.serve 内部的 safe_join 会直接抛 SuspiciousFileOperation；
         # 转成 404，避免把绝对路径/目录结构暴露给客户端。
         raise Http404('Invalid media path') from exc
 
