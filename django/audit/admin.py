@@ -93,7 +93,8 @@ class AuditModelAdmin(admin.ModelAdmin):
         if not collected:
             return
         # 权限组/权限项按 security 记录，普通多对多按 business 记录，互不混杂。
-        security_fields = {'groups', 'user_permissions'}
+        # permissions 是 auth.Group 的权限项多对多；groups / user_permissions 是用户的。
+        security_fields = {'groups', 'user_permissions', 'permissions'}
         security_changes = {
             name: delta for name, delta in collected.items()
             if name in security_fields

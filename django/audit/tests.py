@@ -456,6 +456,94 @@ class AuditAdminMixinTest(TestCase):
         self.assertFalse(get_user_model().objects.filter(pk__in=[u.pk for u in users]).exists())
 
 
+class GroupAdminAuditTest(TestCase):
+    """用户组（auth.Group）走 Admin 时必须进统一审计：改名记业务更新，权限项增删记安全事件。"""
+
+    def setUp(self):
+        self.admin_user = get_user_model().objects.create_user(
+            username='grace', password='pass12345', is_staff=True, is_superuser=True,
+        )
+        self.client.force_login(self.admin_user)
+
+    def _perm(self, codename):
+        from django.contrib.auth.models import Permission
+        from django.contrib.contenttypes.models import ContentType
+        ct, _ = ContentType.objects.get_or_create(app_label='accounts', model='user')
+        perm, _ = Permission.objects.get_or_create(
+            codename=codename, content_type=ct, defaults={'name': codename},
+        )
+        return perm
+
+    def test_group_admin_uses_audit_model_admin(self):
+        from django.contrib.auth.models import Group
+        self.assertIsInstance(admin.site._registry[Group], AuditModelAdmin)
+
+    def test_group_create_via_admin_is_audited(self):
+        from django.contrib.auth.models import Group
+        perm = self._perm('view_user')
+        response = self.client.post(
+            '/admin/auth/group/add/', {'name': 'ops', 'permissions': [perm.pk]},
+        )
+        self.assertEqual(response.status_code, 302)
+        group = Group.objects.get(name='ops')
+
+        entry = AuditLog.objects.get(action=AuditAction.CREATE, module='用户组管理')
+        self.assertEqual(entry.event_type, AuditEventType.BUSINESS)
+        self.assertEqual(entry.actor, self.admin_user)
+        self.assertEqual(entry.object_id, str(group.pk))
+        self.assertEqual(entry.object_repr, 'ops')
+        self.assertEqual(entry.changes['name']['new'], 'ops')
+
+        security = AuditLog.objects.get(action=AuditAction.PERMISSION_CHANGE, module='用户组管理')
+        self.assertEqual(security.event_type, AuditEventType.SECURITY)
+        self.assertIn(str(perm.pk), security.changes['permissions']['added'])
+
+    def test_group_rename_via_admin_records_business_update(self):
+        from django.contrib.auth.models import Group
+        group = Group.objects.create(name='ops')
+        response = self.client.post(
+            f'/admin/auth/group/{group.pk}/change/', {'name': 'ops2', 'permissions': []},
+        )
+        self.assertEqual(response.status_code, 302)
+        group.refresh_from_db()
+        self.assertEqual(group.name, 'ops2')
+
+        entry = AuditLog.objects.get(action=AuditAction.UPDATE, module='用户组管理')
+        self.assertEqual(entry.event_type, AuditEventType.BUSINESS)
+        self.assertEqual(entry.changes['name'], {'old': 'ops', 'new': 'ops2'})
+        self.assertFalse(AuditLog.objects.filter(action=AuditAction.PERMISSION_CHANGE).exists())
+
+    def test_group_permission_change_is_recorded_as_security_event(self):
+        from django.contrib.auth.models import Group
+        group = Group.objects.create(name='ops')
+        perm = self._perm('change_user')
+        group.permissions.add(perm)
+        new_perm = self._perm('delete_user')
+
+        response = self.client.post(
+            f'/admin/auth/group/{group.pk}/change/',
+            {'name': 'ops', 'permissions': [new_perm.pk]},
+        )
+        self.assertEqual(response.status_code, 302)
+
+        security = AuditLog.objects.get(action=AuditAction.PERMISSION_CHANGE, module='用户组管理')
+        self.assertEqual(security.event_type, AuditEventType.SECURITY)
+        self.assertEqual(security.changes['permissions']['added'], [str(new_perm.pk)])
+        self.assertEqual(security.changes['permissions']['removed'], [str(perm.pk)])
+        # 仅权限项变化时不得再多写一条空的业务 update。
+        self.assertFalse(AuditLog.objects.filter(action=AuditAction.UPDATE, module='用户组管理').exists())
+
+    def test_group_delete_via_admin_is_audited(self):
+        from django.contrib.auth.models import Group
+        group = Group.objects.create(name='temp')
+        response = self.client.post(f'/admin/auth/group/{group.pk}/delete/', {'post': 'yes'})
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Group.objects.filter(pk=group.pk).exists())
+        entry = AuditLog.objects.get(action=AuditAction.DELETE, module='用户组管理')
+        self.assertEqual(entry.actor, self.admin_user)
+        self.assertEqual(entry.object_repr, 'temp')
+
+
 class AuditMiddlewareTest(TestCase):
 
     def setUp(self):

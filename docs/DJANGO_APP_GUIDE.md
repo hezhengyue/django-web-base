@@ -1,6 +1,26 @@
 # DJANGO_APP_GUIDE.md —— App 划分与接入硬性规定
 
-> 新增业务 App 前必读。目录分层见 `PROJECT_STRUCTURE.md`，命名与数据规范见 `CODING_STANDARDS.md`。
+> 新增业务 App 前必读。目录分层见 `PROJECT_STRUCTURE.md`，命名与数据规范见 `CODING_STANDARDS.md`，AI 协作约束见 `AI_DEVELOPMENT.md`。
+
+## 0. 总原则：Django 原生优先，Admin 优先
+
+Django 有现成的功能就优先使用 Django；`ModelAdmin` 能实现的，不另写页面。新增业务模块按下面顺序决策，**上一档能解决就不进入下一档**：
+
+| 顺序 | 方案 | 典型场景 |
+| --- | --- | --- |
+| 1 | Django 原生能力（Auth / Group / Permission / ORM / Forms / Migrations / Sessions / Messages） | 用户、用户组、权限、数据模型、表单校验，一律不重新实现 RBAC 或用户体系 |
+| 2 | Django Admin + `ModelAdmin`（或 `audit.admin.AuditModelAdmin`） | 列表、搜索、筛选、分页、增删改、批量操作、Inline、导出、改状态 |
+| 3 | Admin 扩展点（`@admin.action`、`ModelAdmin.get_urls()`、自定义 `Form`、覆写 Admin 模板） | 表单/列表形态内能容纳的额外动作，例如批量导入、导出、预览 |
+| 4 | 独立业务页面（`views.py` + `urls.py` + App 内模板） | 仅当第 1–3 档确实无法合理实现：实时进度/长轮询、SSH 或浏览器自动化过程、多步向导、Admin 做不了的复杂仪表盘、纯 JSON 接口 |
+
+判断口诀：
+
+- 只是"多一张表、多一个菜单" → 只写 `models.py` + `admin.py`，**不建** `views.py` / `urls.py`。
+- 只是"批量改状态 / 导出 / 同步" → `@admin.action` 或 `ModelAdmin.get_urls()` 加一个 Admin 视图，不另起页面。
+- 只是"字段联动 / 额外校验" → `forms.py` + `ModelAdmin.form`。
+- 需要独立页面时，必须能在注释或 PR 说明里写清楚"为什么原生 Admin 做不到"。
+
+**审计约定**：会被人工增删改的业务模型，Admin 一律继承 `audit.admin.AuditModelAdmin`（设置 `audit_module`），由基类统一记录 create / update / delete / bulk_delete 与权限类 M2M 变更；只读历史类模型（如 `AuditLog`、`Job`、`JobLog`）可单独写只读 `ModelAdmin` 并关闭增删改权限。原生 `Group` 已被 `accounts.admin.GroupAdmin` 接管并纳入审计，不要再注册第二份。
 
 ## 1. 划分原则
 
@@ -85,6 +105,10 @@
 
 ## 4. 接入自检清单
 
+- [ ] 已按第 0 节判断过：能用 Admin 解决的没有另写页面；确需独立页面的已在注释/说明里写明原因
+- [ ] 业务 ModelAdmin 继承 `AuditModelAdmin` 并设置 `audit_module`（只读历史类模型除外）
+- [ ] 权限只用 Django 原生 `has_perm()` / `is_staff` / `@staff_member_required`，未自造角色表或权限表
+- [ ] 未新建 `templates/` 外的自研后台框架，未引入第三方 Admin UI，未改写 Django Admin 整体外观
 - [ ] `BUSINESS_APPS` 已登记完整 AppConfig 路径
 - [ ] `ready()` 无 I/O
 - [ ] `app_name` 已声明，`reverse()` 带命名空间

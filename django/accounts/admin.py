@@ -1,6 +1,8 @@
 # accounts/admin.py
 from django.contrib import admin
+from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+from django.contrib.auth.models import Group
 from django.utils.translation import gettext_lazy as _
 
 from audit.admin import AuditModelAdmin
@@ -45,3 +47,16 @@ class UserAdmin(AuditModelAdmin, BaseUserAdmin):
         form = super().get_form(request, obj, **kwargs)
         form.base_fields['phone'].required = False
         return form
+
+
+# django.contrib.auth.admin 已把原生 GroupAdmin 注册到 auth.Group，先注销再注册审计版。
+# 列表/搜索/权限选择器（filter_horizontal）行为全部沿用原生 BaseGroupAdmin。
+admin.site.unregister(Group)
+
+
+@admin.register(Group)
+class GroupAdmin(AuditModelAdmin, BaseGroupAdmin):
+    """原生 GroupAdmin + 统一审计：用户组改名记业务更新，权限项增删记安全事件。"""
+
+    audit_exclude_fields = ()
+    audit_module = '用户组管理'

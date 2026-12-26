@@ -17,14 +17,15 @@
 
 ## 开发者与 AI 协作必读规范索引
 
-**开始任何业务开发、或让 AI 在本仓库写代码前，必须依次阅读以下四份文件**：
+**开始任何业务开发、或让 AI 在本仓库写代码前，必须依次阅读以下五份文件**（根目录 `AGENTS.md` 是 AI 助手的速查入口）：
 
 | 顺序 | 文档 | 解决什么问题 |
 | --- | --- | --- |
 | 1 | [CONTRACT.md](CONTRACT.md) | 机器可验证的强制契约（FAIL/WARN 与退出码），冲突时以检查器为准 |
 | 2 | [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) | 顶层与 `django/` 内各目录放什么，L0→L3 单向依赖 DAG |
-| 3 | [docs/DJANGO_APP_GUIDE.md](docs/DJANGO_APP_GUIDE.md) | App 划分原则、渐进式内部结构、新 App 接入 6 条铁律 |
+| 3 | [docs/DJANGO_APP_GUIDE.md](docs/DJANGO_APP_GUIDE.md) | Admin 优先决策顺序、App 划分原则、渐进式内部结构、新 App 接入 6 条铁律 |
 | 4 | [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) | 命名表与黑名单、数据与安全规范、异步/邮件边界、能力复用对照 |
+| 5 | [docs/AI_DEVELOPMENT.md](docs/AI_DEVELOPMENT.md) | AI 编码助手开发规范：红线、改动边界、验证与交付纪律 |
 
 前端接入另见 [docs/FRONTEND.md](docs/FRONTEND.md)。
 
